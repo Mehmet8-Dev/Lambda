@@ -65,6 +65,8 @@ func (c *clientStreamWrapper) Recv() (*pkgproto.Envelope, error) {
 	return out, nil
 }
 
+type ControlServiceServer interface{}
+
 type MasterStreamHandler struct {
 	Broker *connection.Broker
 	Codec  *protocol.PayloadCodec
@@ -74,7 +76,7 @@ type MasterStreamHandler struct {
 func RegisterControlService(s *grpc.Server, h *MasterStreamHandler) {
 	sd := grpc.ServiceDesc{
 		ServiceName: "lambda.control.v1.ControlService",
-		HandlerType: (*MasterStreamHandler)(nil),
+		HandlerType: (*ControlServiceServer)(nil),
 		Streams: []grpc.StreamDesc{
 			{
 				StreamName:    "Stream",
