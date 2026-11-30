@@ -3,6 +3,7 @@ package protocol
 import (
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,19 @@ var (
 type PayloadCodec struct {
 	Enabled bool
 	aead    cipher.AEAD
+}
+
+// NewPayloadCodecFromHex constructs a codec from the 64-character hex key
+// accepted by the master and slave command-line flags.
+func NewPayloadCodecFromHex(keyHex string) (*PayloadCodec, error) {
+	if keyHex == "" {
+		return NewPayloadCodec(false, nil)
+	}
+	key, err := hex.DecodeString(keyHex)
+	if err != nil {
+		return nil, fmt.Errorf("decode payload key hex: %w", err)
+	}
+	return NewPayloadCodec(true, key)
 }
 
 func NewPayloadCodec(enabled bool, key []byte) (*PayloadCodec, error) {

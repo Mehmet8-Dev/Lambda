@@ -43,3 +43,13 @@ func TestPayloadCodecInvalidKey(t *testing.T) {
 		t.Fatalf("expected ErrInvalidKeyLength, got %v", err)
 	}
 }
+
+func TestPayloadCodecFromHex(t *testing.T) {
+	codec, err := NewPayloadCodecFromHex("4242424242424242424242424242424242424242424242424242424242424242")
+	if err != nil || !codec.Enabled {
+		t.Fatalf("expected enabled codec, got codec=%+v err=%v", codec, err)
+	}
+	if _, err := NewPayloadCodecFromHex("not-hex"); err == nil {
+		t.Fatal("expected malformed hex error")
+	}
+}
