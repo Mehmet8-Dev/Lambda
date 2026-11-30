@@ -8,7 +8,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
 	"github.com/Mehmet8-Dev/Lambda/internal/controlhttp"
 	"github.com/Mehmet8-Dev/Lambda/internal/metrics"
+	codec "github.com/Mehmet8-Dev/Lambda/internal/protocol"
 	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
 	"github.com/Mehmet8-Dev/Lambda/internal/telemetry"
@@ -24,17 +27,22 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 )
 
 func main() {
 	addr := flag.String("addr", ":8443", "gRPC listen address")
-	metricsAddr := flag.String("metrics-addr", ":9090", "Prometheus /metrics listen address")
+	metricsAddr := flag.String("metrics-addr", "127.0.0.1:9090", "Prometheus/control HTTP listen address")
 	cert := flag.String("cert", "certs/master.crt", "master cert")
 	key := flag.String("key", "certs/master.key", "master key")
 	ca := flag.String("ca", "certs/ca.crt", "CA cert")
 	dbPrimary := flag.String("db-primary", storage.DefaultPostgresDSN, "primary PostgreSQL DSN (port 5099)")
 	dbReplica := flag.String("db-replica", "", "read-only replica PostgreSQL DSN")
 	hbTTL := flag.Duration("hb-ttl", 30*time.Second, "heartbeat TTL before marking slave offline")
+	masterID := flag.String("master-id", "", "unique master instance ID (defaults to hostname)")
+	payloadKeyHex := flag.String("payload-key-hex", "", "optional 64-hex-character ChaCha20-Poly1305 payload key")
+	payloadKeyFile := flag.String("payload-key-file", "", "file containing optional 64-hex-character payload key (preferred over command-line key)")
+	controlTokenFile := flag.String("control-token-file", "", "required file containing bearer token for control API")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -49,22 +57,102 @@ func main() {
 	if err := store.Migrate(ctx); err != nil {
 		log.Fatalf("storage migrate: %v", err)
 	}
+	if *masterID == "" {
+		host, hostErr := os.Hostname()
+		if hostErr != nil || host == "" {
+			host = "unknown"
+		}
+		*masterID = "master-" + host
+	}
+	if err := store.UpsertMaster(ctx, *masterID, *addr, "online"); err != nil {
+		log.Fatalf("master registration: %v", err)
+	}
+	isLeader, err := store.AcquireLeadership(ctx, *masterID)
+	if err != nil {
+		log.Fatalf("acquire leadership: %v", err)
+	}
+	if !isLeader {
+		log.Printf("[master] started as follower; task dispatch remains on the current leader")
+	}
+	defer func() { _ = store.ReleaseLeadership(context.Background(), *masterID) }()
+	defer func() { _ = store.SetMasterStatus(context.Background(), *masterID, "offline") }()
+	if *payloadKeyFile != "" {
+		if *payloadKeyHex != "" {
+			log.Fatal("use only one of payload-key-file and payload-key-hex")
+		}
+		raw, readErr := os.ReadFile(*payloadKeyFile)
+		if readErr != nil {
+			log.Fatalf("read payload key: %v", readErr)
+		}
+		*payloadKeyHex = strings.TrimSpace(string(raw))
+	}
+	payloadCodec, err := codec.NewPayloadCodecFromHex(*payloadKeyHex)
+	if err != nil {
+		log.Fatalf("payload codec: %v", err)
+	}
+	if *controlTokenFile == "" {
+		log.Fatal("control-token-file is required to enable the control API")
+	}
+	controlTokenRaw, err := os.ReadFile(*controlTokenFile)
+	if err != nil {
+		log.Fatalf("read control token: %v", err)
+	}
+	controlToken := strings.TrimSpace(string(controlTokenRaw))
+	if controlToken == "" {
+		log.Fatal("control token file is empty")
+	}
 
 	broker := connection.NewBroker()
 	policy := authorization.NewPolicy("ping", "health_check", "sys_info")
 	sched := scheduler.NewScheduler(broker, policy, 256, 4)
-	sched.Start(ctx)
-	defer sched.Stop()
-	go sched.StartDBPoller(ctx, store, 2*time.Second)
+	if isLeader {
+		sched.Start(ctx)
+		defer sched.Stop()
+		go sched.StartDBPoller(ctx, store, 2*time.Second)
+	}
 
+	publishPeers := func() {
+		peers, err := store.ListPeers(ctx)
+		if err != nil {
+			log.Printf("[master] list peers for propagation: %v", err)
+			return
+		}
+		raw, err := json.Marshal(peers)
+		if err != nil {
+			log.Printf("[master] encode peers for propagation: %v", err)
+			return
+		}
+		env := protocol.NewEnvelope(protocol.TypeAck, "master", "all", raw)
+		env.Headers = map[string]string{"event": "peer_list"}
+		broker.Publish(*env)
+	}
 	tracker := telemetry.NewHeartbeatTracker(store, *hbTTL)
+	tracker.OnStale = publishPeers
 	go tracker.StartSweeper(ctx, 15*time.Second)
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := store.UpdateMasterHeartbeat(ctx, *masterID); err != nil {
+					log.Printf("[master] heartbeat record: %v", err)
+				}
+			}
+		}
+	}()
 
-	exporter := metrics.NewExporter(store)
+	exporter := metrics.NewExporter(store).WithBroker(broker)
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", exporter)
-	controlhttp.NewServer(store, policy).RegisterRoutes(mux)
-	metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux}
+	control := controlhttp.NewServer(store, policy).WithBearerToken(controlToken)
+	if isLeader {
+		control.WithScheduler(sched)
+	}
+	control.RegisterRoutes(mux)
+	metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		log.Printf("[master] metrics listening on %s/metrics", *metricsAddr)
 		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -82,10 +170,15 @@ func main() {
 		log.Fatalf("listen %s: %v", *addr, err)
 	}
 
-	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
+	grpcServer := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(tlsCfg)),
+		grpc.MaxRecvMsgSize(1<<20), grpc.MaxSendMsgSize(1<<20),
+		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: 5 * time.Minute, Time: 30 * time.Second, Timeout: 10 * time.Second}),
+	)
 
 	handler := &transport.MasterStreamHandler{
 		Broker: broker,
+		Codec:  payloadCodec,
 		OnRecv: func(slaveID, peerAddr string, env protocol.Envelope) {
 			switch env.Type {
 			case protocol.TypeRegister:
@@ -96,13 +189,7 @@ func main() {
 				_ = store.UpsertPeer(ctx, slaveID, peerAddr, env.Headers["capabilities"])
 				_ = store.LogAudit(ctx, slaveID, "register", "ok", peerAddr)
 
-				if peers, err := store.ListPeers(ctx); err == nil {
-					if raw, err := json.Marshal(peers); err == nil {
-						ack := protocol.NewEnvelope(protocol.TypeAck, "master", "slave."+slaveID, raw)
-						ack.Headers = map[string]string{"event": "peer_list"}
-						broker.Publish(*ack)
-					}
-				}
+				publishPeers()
 			case protocol.TypeHearthbeat:
 				exporter.HeartbeatsTotal.Add(1)
 				if err := tracker.OnHeartbeat(ctx, slaveID); err != nil {
@@ -113,18 +200,38 @@ func main() {
 					log.Printf("[master] heartbeat db error slave=%s: %v", slaveID, err)
 				}
 			case protocol.TypeResult:
-				exporter.TasksDispatched.Add(1)
 				if env.CorrID != "" {
 					dbCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-					_ = store.UpdateTaskResult(dbCtx, env.CorrID, "completed", env.Payload)
-					_ = store.LogAudit(dbCtx, slaveID, "task_result", "completed", env.CorrID)
+					ok, err := store.CompleteTask(dbCtx, env.CorrID, slaveID, "completed", env.Payload)
+					if err != nil || !ok {
+						log.Printf("[master] reject result slave=%s task=%s err=%v", slaveID, env.CorrID, err)
+					} else {
+						exporter.TasksCompleted.Add(1)
+						_ = store.LogAudit(dbCtx, slaveID, "task_result", "completed", env.CorrID)
+					}
 					cancel()
 				}
 			case protocol.TypeError:
 				if env.CorrID != "" {
 					dbCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-					_ = store.UpdateTaskResult(dbCtx, env.CorrID, "failed", env.Payload)
-					_ = store.LogAudit(dbCtx, slaveID, "task_result", "failed", env.CorrID)
+					ok, err := store.CompleteTask(dbCtx, env.CorrID, slaveID, "failed", env.Payload)
+					if err != nil || !ok {
+						log.Printf("[master] reject error result slave=%s task=%s err=%v", slaveID, env.CorrID, err)
+					} else {
+						exporter.TasksFailed.Add(1)
+						_ = store.LogAudit(dbCtx, slaveID, "task_result", "failed", env.CorrID)
+					}
+					cancel()
+				}
+			case protocol.TypeAck:
+				if env.Headers["event"] == "task_received" && env.CorrID != "" {
+					dbCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					ok, err := store.AcknowledgeTask(dbCtx, env.CorrID, slaveID)
+					if err != nil || !ok {
+						log.Printf("[master] reject task ack slave=%s task=%s err=%v", slaveID, env.CorrID, err)
+					} else {
+						exporter.TasksDispatched.Add(1)
+					}
 					cancel()
 				}
 			default:
