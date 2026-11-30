@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -53,6 +54,15 @@ type PeerRecord struct {
 	UpdatedAt    time.Time
 }
 
+type MasterRecord struct {
+	ID        string    `json:"id"`
+	Addr      string    `json:"addr"`
+	Status    string    `json:"status"`
+	IsLeader  bool      `json:"is_leader"`
+	StartedAt time.Time `json:"started_at"`
+	LastSeen  time.Time `json:"last_seen"`
+}
+
 type Store interface {
 	Migrate(ctx context.Context) error
 	UpsertSlave(ctx context.Context, id, status string) error
@@ -60,7 +70,10 @@ type Store interface {
 	MarkOfflineStale(ctx context.Context, ttl time.Duration) (int64, error)
 	ListAliveSlaves(ctx context.Context) ([]SlaveRecord, error)
 	ClaimPendingTasks(ctx context.Context, limit int) ([]TaskRecord, error)
-	UpdateTaskResult(ctx context.Context, id, status string, result []byte) error
+	AcknowledgeTask(ctx context.Context, id, slaveID string) (bool, error)
+	CompleteTask(ctx context.Context, id, slaveID, status string, result []byte) (bool, error)
+	ReleaseTask(ctx context.Context, id, reason string) error
+	RequeueExpiredTasks(ctx context.Context, maxAttempts int) (int64, error)
 	UpsertPeer(ctx context.Context, slaveID, addr, capabilities string) error
 	ListPeers(ctx context.Context) ([]PeerRecord, error)
 	LogAudit(ctx context.Context, slaveID, action, status, detail string) error
@@ -74,6 +87,8 @@ type PostgresStore struct {
 	primary     *sql.DB
 	replica     *sql.DB
 	primaryDown atomic.Bool
+	leaderMu    sync.Mutex
+	leaderConn  *sql.Conn
 }
 
 func NewPostgresStore(primaryDSN, replicaDSN string) (*PostgresStore, error) {
@@ -175,7 +190,9 @@ SELECT id, status, last_seen
 FROM slaves
 WHERE status = 'online'
 ORDER BY last_seen DESC;`
-	rows, err := s.replica.QueryContext(ctx, q)
+	// Task placement is membership-critical; read the writer so a just
+	// registered/offlined member is not hidden by replica lag.
+	rows, err := s.writeDB().QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +215,8 @@ func (s *PostgresStore) ClaimPendingTasks(ctx context.Context, limit int) ([]Tas
 	}
 	const q = `
 UPDATE tasks
-SET status = 'dispatched', updated_at = NOW()
+SET status = 'leased', attempt_count = attempt_count + 1,
+    lease_until = NOW() + INTERVAL '2 minutes', updated_at = NOW()
 WHERE id IN (
 	SELECT id FROM tasks
 	WHERE status = 'pending'
@@ -224,13 +242,54 @@ RETURNING id, slave_id, action, payload;`
 	return out, rows.Err()
 }
 
-func (s *PostgresStore) UpdateTaskResult(ctx context.Context, id, status string, result []byte) error {
+func (s *PostgresStore) AcknowledgeTask(ctx context.Context, id, slaveID string) (bool, error) {
 	const q = `
 UPDATE tasks
-SET status = $2, result = $3, updated_at = NOW()
-WHERE id = $1;`
-	_, err := s.writeDB().ExecContext(ctx, q, id, status, result)
+SET status = 'delivered', delivered_at = NOW(), updated_at = NOW()
+WHERE id = $1 AND slave_id = $2 AND status = 'leased';`
+	result, err := s.writeDB().ExecContext(ctx, q, id, slaveID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+func (s *PostgresStore) CompleteTask(ctx context.Context, id, slaveID, status string, payload []byte) (bool, error) {
+	if status != "completed" && status != "failed" {
+		return false, fmt.Errorf("invalid terminal task status %q", status)
+	}
+	const q = `
+UPDATE tasks
+SET status = $3, result = $4, completed_at = NOW(), lease_until = NULL, updated_at = NOW()
+WHERE id = $1 AND slave_id = $2 AND status IN ('leased', 'delivered');`
+	result, err := s.writeDB().ExecContext(ctx, q, id, slaveID, status, payload)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+func (s *PostgresStore) ReleaseTask(ctx context.Context, id, reason string) error {
+	_, err := s.writeDB().ExecContext(ctx, `UPDATE tasks SET status = 'pending', lease_until = NULL, last_error = $2, updated_at = NOW() WHERE id = $1 AND status = 'leased'`, id, reason)
 	return err
+}
+
+func (s *PostgresStore) RequeueExpiredTasks(ctx context.Context, maxAttempts int) (int64, error) {
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	const q = `
+WITH expired AS (
+ UPDATE tasks SET status = CASE WHEN attempt_count >= $1 THEN 'dead_letter' ELSE 'pending' END,
+  lease_until = NULL, last_error = 'delivery lease expired', updated_at = NOW()
+ WHERE status IN ('leased', 'delivered') AND lease_until < NOW()
+ RETURNING id
+) SELECT COUNT(*) FROM expired;`
+	var n int64
+	err := s.writeDB().QueryRowContext(ctx, q, maxAttempts).Scan(&n)
+	return n, err
 }
 
 func (s *PostgresStore) CreateTask(ctx context.Context, id, slaveID, action string, payload []byte) error {
@@ -271,7 +330,8 @@ FROM slave_peers p
 JOIN slaves s ON s.id = p.slave_id
 WHERE s.status = 'online'
 ORDER BY p.updated_at DESC;`
-	rows, err := s.replica.QueryContext(ctx, q)
+	// Peer propagation is membership-critical; do not wait for replica lag.
+	rows, err := s.writeDB().QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +346,73 @@ ORDER BY p.updated_at DESC;`
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// UpsertMaster records this master instance so deployments can observe active
+// control-plane members even when currently operating in single-leader mode.
+func (s *PostgresStore) UpsertMaster(ctx context.Context, id, addr, status string) error {
+	const q = `
+INSERT INTO masters (id, addr, status, is_leader, started_at, last_seen)
+VALUES ($1, $2, $3, FALSE, NOW(), NOW())
+ON CONFLICT (id) DO UPDATE SET addr = EXCLUDED.addr, status = EXCLUDED.status, is_leader = FALSE, last_seen = NOW();`
+	_, err := s.writeDB().ExecContext(ctx, q, id, addr, status)
+	return err
+}
+
+const leaderLockID int64 = 622479293
+
+// AcquireLeadership holds a PostgreSQL advisory lock on a dedicated connection.
+// At most one live master can obtain it for a database cluster.
+func (s *PostgresStore) AcquireLeadership(ctx context.Context, id string) (bool, error) {
+	s.leaderMu.Lock()
+	defer s.leaderMu.Unlock()
+	if s.leaderConn != nil {
+		return true, nil
+	}
+	conn, err := s.primary.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	var acquired bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, leaderLockID).Scan(&acquired); err != nil {
+		conn.Close()
+		return false, err
+	}
+	if !acquired {
+		conn.Close()
+		return false, nil
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE masters SET is_leader = (id = $1) WHERE status = 'online'`, id); err != nil {
+		conn.Close()
+		return false, err
+	}
+	s.leaderConn = conn
+	return true, nil
+}
+
+func (s *PostgresStore) ReleaseLeadership(ctx context.Context, id string) error {
+	s.leaderMu.Lock()
+	defer s.leaderMu.Unlock()
+	if s.leaderConn == nil {
+		return nil
+	}
+	_, err := s.leaderConn.ExecContext(ctx, `UPDATE masters SET is_leader = FALSE WHERE id = $1`, id)
+	closeErr := s.leaderConn.Close()
+	s.leaderConn = nil
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func (s *PostgresStore) UpdateMasterHeartbeat(ctx context.Context, id string) error {
+	_, err := s.writeDB().ExecContext(ctx, `UPDATE masters SET status = 'online', last_seen = NOW() WHERE id = $1`, id)
+	return err
+}
+
+func (s *PostgresStore) SetMasterStatus(ctx context.Context, id, status string) error {
+	_, err := s.writeDB().ExecContext(ctx, `UPDATE masters SET status = $2, last_seen = NOW() WHERE id = $1`, id, status)
+	return err
 }
 
 func (s *PostgresStore) LogAudit(ctx context.Context, slaveID, action, status, detail string) error {
@@ -305,6 +432,7 @@ func (s *PostgresStore) QueryPGStats(ctx context.Context) (int, int64, error) {
 }
 
 func (s *PostgresStore) Close() error {
+	_ = s.ReleaseLeadership(context.Background(), "")
 	var err1 error
 	if s.replica != nil && s.replica != s.primary {
 		err1 = s.replica.Close()
