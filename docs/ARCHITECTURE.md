@@ -25,14 +25,14 @@ Proje, Go standartlarına uygun olarak **gevşek bağlı (loosely coupled)** ve 
 | Modül | Sorumluluk | Değiştirilebilirlik / İzolasyon |
 | :--- | :--- | :--- |
 | `internal/transport` | Ham ağ iletişimi (TCP, HTTP, mTLS, gRPC vb.) | Üst katmanlar ağ protokolünden bağımsızdır. |
-| `internal/protocol` | Mesaj çerçeveleme (framing), serileştirme ve doğrulama | `sync.Pool` ile bellek tahsisini (allocation) en aza indirir. |
+| `internal/protocol` | Mesaj şifreleme, Envelope dönüşümü ve doğrulama | ChaCha20-Poly1305 payload codec’i ile transport katmanını tamamlar. |
 | `internal/connection` | Bağlantı yaşam döngüsü, pool yönetimi, backpressure | Sınırlı worker pool ve `context.Context` ile kontrol edilir. |
 | `internal/scheduler` | Yetkili görevlerin kuyruklanması ve zamanlanması | Bounded (sınırlı) kuyruk yapısı ile bellek taşmasını önler. |
 | `internal/telemetry` | Slave düğümlerden gelen heartbeat ve sağlık verileri | Asenkron ve non-blocking olarak işlenir. |
 | `internal/authentication` | Kimlik doğrulama (mTLS, token vb.) | Transport katmanına takılabilir (pluggable) yapıdadır. |
 | `internal/authorization` | İşlem bazlı yetkilendirme (yalnızca tanımlı komutlar) | Her Slave yalnızca kendisine atanan işlemleri yürütebilir. |
-| `internal/storage` | Kalıcı veri katmanı (SQLite, PostgreSQL vb.) | Repository arayüzü arkasında izole edilir. |
-| `internal/metrics` | Performans ölçümü (Prometheus, OpenTelemetry) | Bağlantı/saniye, mesaj/saniye, P99 gecikme, heap/GC takibi. |
+| `internal/storage` | PostgreSQL kalıcılığı, migration ve liderlik kilidi | Lease tabanlı task durumları ve PostgreSQL advisory lock kullanır. |
+| `internal/metrics` | Prometheus metrikleri | Heartbeat, task yaşam döngüsü, broker drop, heap/GC ve PostgreSQL istatistikleri. |
 
 3. **Test İzolasyonu (`tests/`):**
    * Birim testleri (unit tests) ilgili modülün kendi dizininde (`*_test.go`) yer alır.
