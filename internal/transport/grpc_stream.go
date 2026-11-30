@@ -62,6 +62,15 @@ func (h *MasterStreamHandler) Stream(stream v1.ControlService_StreamServer) erro
 	errCh := make(chan error, 1)
 	go func() {
 		for env := range sess.SendCh {
+			if h.Codec != nil && h.Codec.Enabled && len(env.Payload) > 0 {
+				aad := []byte(env.SenderID + ":" + string(env.Type))
+				ct, err := h.Codec.Encrypt(env.Payload, aad)
+				if err != nil {
+					errCh <- fmt.Errorf("encrypt payload: %w", err)
+					return
+				}
+				env.Payload = ct
+			}
 			if err := stream.Send(ToProto(&env)); err != nil {
 				errCh <- err
 				return
@@ -78,6 +87,14 @@ func (h *MasterStreamHandler) Stream(stream v1.ControlService_StreamServer) erro
 			return err
 		}
 		env := FromProto(pbEnv)
+		if h.Codec != nil && h.Codec.Enabled && len(env.Payload) > 0 {
+			aad := []byte(env.SenderID + ":" + string(env.Type))
+			pt, err := h.Codec.Decrypt(env.Payload, aad)
+			if err != nil {
+				return fmt.Errorf("decrypt payload from %s: %w", sess.ID, err)
+			}
+			env.Payload = pt
+		}
 		if env.Type == pkgproto.TypePublish && env.Topic != "" {
 			h.Broker.Publish(env)
 		}

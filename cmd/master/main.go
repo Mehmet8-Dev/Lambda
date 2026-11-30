@@ -15,6 +15,7 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
 	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
+	"github.com/Mehmet8-Dev/Lambda/internal/controlhttp"
 	"github.com/Mehmet8-Dev/Lambda/internal/metrics"
 	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
@@ -62,6 +63,7 @@ func main() {
 	exporter := metrics.NewExporter(store)
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", exporter)
+	controlhttp.NewServer(store, policy).RegisterRoutes(mux)
 	metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux}
 	go func() {
 		log.Printf("[master] metrics listening on %s/metrics", *metricsAddr)
@@ -113,8 +115,17 @@ func main() {
 			case protocol.TypeResult:
 				exporter.TasksDispatched.Add(1)
 				if env.CorrID != "" {
-					_ = store.UpdateTaskResult(ctx, env.CorrID, "completed", env.Payload)
-					_ = store.LogAudit(ctx, slaveID, "task_result", "completed", env.CorrID)
+					dbCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					_ = store.UpdateTaskResult(dbCtx, env.CorrID, "completed", env.Payload)
+					_ = store.LogAudit(dbCtx, slaveID, "task_result", "completed", env.CorrID)
+					cancel()
+				}
+			case protocol.TypeError:
+				if env.CorrID != "" {
+					dbCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					_ = store.UpdateTaskResult(dbCtx, env.CorrID, "failed", env.Payload)
+					_ = store.LogAudit(dbCtx, slaveID, "task_result", "failed", env.CorrID)
+					cancel()
 				}
 			default:
 				log.Printf("[master] recv from=%s peer=%s type=%s topic=%s", slaveID, peerAddr, env.Type, env.Topic)
