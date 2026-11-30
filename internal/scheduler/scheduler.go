@@ -28,6 +28,7 @@ type Scheduler struct {
 	queue   chan Task
 	workers int
 	wg      sync.WaitGroup
+	store   storage.Store
 }
 
 func NewScheduler(broker *connection.Broker, policy *authorization.Policy, queueSize,
@@ -84,13 +85,18 @@ func (s *Scheduler) worker(ctx context.Context) {
 				"slave."+t.SlaveID, t.Payload)
 			env.ID = t.ID
 			env.Headers = map[string]string{"action": t.Action}
-			s.broker.Publish(*env)
+			if s.broker.Publish(*env) == 0 && s.store != nil {
+				if err := s.store.ReleaseTask(ctx, t.ID, "target slave is not connected"); err != nil {
+					log.Printf("[scheduler] release %s: %v", t.ID, err)
+				}
+			}
 		}
 	}
 }
 
 // StartDBPoller periodically claims pending tasks from PostgreSQL and pushes them to the scheduler queue.
 func (s *Scheduler) StartDBPoller(ctx context.Context, store storage.Store, interval time.Duration) {
+	s.store = store
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
@@ -102,6 +108,11 @@ func (s *Scheduler) StartDBPoller(ctx context.Context, store storage.Store, inte
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if n, err := store.RequeueExpiredTasks(ctx, 5); err != nil {
+				log.Printf("[scheduler] lease sweep error: %v", err)
+			} else if n > 0 {
+				log.Printf("[scheduler] requeued %d expired task(s)", n)
+			}
 			tasks, err := store.ClaimPendingTasks(ctx, 32)
 			if err != nil {
 				log.Printf("[scheduler] db poll error: %v", err)
@@ -115,6 +126,7 @@ func (s *Scheduler) StartDBPoller(ctx context.Context, store storage.Store, inte
 					Payload: t.Payload,
 				}); err != nil {
 					log.Printf("[scheduler] enqueue %s failed: %v", t.ID, err)
+					_ = store.ReleaseTask(ctx, t.ID, "scheduler queue full")
 				}
 			}
 		}
