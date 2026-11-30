@@ -14,6 +14,12 @@ import (
 var migrationFS embed.FS
 
 func runMigrations(ctx context.Context, db *sql.DB) error {
+	// Serialize startup migrations across master instances. The lock is scoped to
+	// this database session and released even when a migration fails.
+	if _, err := db.ExecContext(ctx, `SELECT pg_advisory_lock(622479294)`); err != nil {
+		return fmt.Errorf("acquire migration lock: %w", err)
+	}
+	defer func() { _, _ = db.ExecContext(context.Background(), `SELECT pg_advisory_unlock(622479294)`) }()
 	if _, err := db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INT PRIMARY KEY,
