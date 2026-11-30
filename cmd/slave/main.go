@@ -13,14 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	v1 "github.com/Mehmet8-Dev/Lambda/api/control/v1"
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
-	_ "github.com/Mehmet8-Dev/Lambda/internal/transport"
+	"github.com/Mehmet8-Dev/Lambda/internal/transport"
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
-
-const controlStreamMethod = "/lambda.control.v1.ControlService/Stream"
 
 func main() {
 	target := flag.String("master", "127.0.0.1:8443", "master address")
@@ -58,7 +57,6 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 	conn, err := grpc.NewClient(
 		target,
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
-		grpc.WithDefaultCallOptions(grpc.CallContentSubtype("Lambda-json")),
 	)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
@@ -68,26 +66,23 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	stream, err := conn.NewStream(sessCtx, &grpc.StreamDesc{
-		StreamName:    "Stream",
-		ServerStreams: true,
-		ClientStreams: true,
-	}, controlStreamMethod)
+	client := v1.NewControlServiceClient(conn)
+	stream, err := client.Stream(sessCtx)
 	if err != nil {
 		return fmt.Errorf("open stream: %w", err)
 	}
 
-	outCh := make(chan *protocol.Envelope, 64)
+	outCh := make(chan *v1.Envelope, 64)
 	errCh := make(chan error, 1)
 
-	// Single writer goroutine: gRPC-Go does not allow concurrent SendMsg calls.
+	// Single writer goroutine: gRPC-Go does not allow concurrent Send calls.
 	go func() {
 		for {
 			select {
 			case <-sessCtx.Done():
 				return
 			case msg := <-outCh:
-				if err := stream.SendMsg(msg); err != nil {
+				if err := stream.Send(msg); err != nil {
 					errCh <- err
 					return
 				}
@@ -98,7 +93,7 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 	// 1. Register with capabilities
 	reg := protocol.NewEnvelope(protocol.TypeRegister, slaveID, "", nil)
 	reg.Headers = map[string]string{"capabilities": "ping,health_check,sys_info"}
-	outCh <- reg
+	outCh <- transport.ToProto(reg)
 	backoff.Reset()
 
 	// 2. Heartbeat producer
@@ -111,7 +106,7 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 				return
 			case <-ticker.C:
 				select {
-				case outCh <- protocol.NewEnvelope(protocol.TypeHearthbeat, slaveID, "", nil):
+				case outCh <- transport.ToProto(protocol.NewEnvelope(protocol.TypeHearthbeat, slaveID, "", nil)):
 				default:
 				}
 			}
@@ -120,10 +115,11 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 
 	// 3. Receive Tasks & Peer Discovery ACKs
 	for {
-		var env protocol.Envelope
-		if err := stream.RecvMsg(&env); err != nil {
+		pbEnv, err := stream.Recv()
+		if err != nil {
 			return err
 		}
+		env := transport.FromProto(pbEnv)
 		switch env.Type {
 		case protocol.TypeAck:
 			if env.Headers["event"] == "peer_list" {
@@ -136,7 +132,7 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 			res := protocol.NewEnvelope(protocol.TypeResult, slaveID, env.Topic, resultPayload)
 			res.CorrID = env.ID
 			select {
-			case outCh <- res:
+			case outCh <- transport.ToProto(res):
 			case <-sessCtx.Done():
 				return sessCtx.Err()
 			}

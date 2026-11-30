@@ -11,14 +11,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	v1 "github.com/Mehmet8-Dev/Lambda/api/control/v1"
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
-	_ "github.com/Mehmet8-Dev/Lambda/internal/transport"
+	"github.com/Mehmet8-Dev/Lambda/internal/transport"
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
-
-const controlStreamMethod = "/lambda.control.v1.ControlService/Stream"
 
 func main() {
 	target := flag.String("master", "127.0.0.1:8443", "master address")
@@ -55,7 +54,6 @@ func main() {
 			c, err := grpc.NewClient(
 				*target,
 				grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
-				grpc.WithDefaultCallOptions(grpc.CallContentSubtype("Lambda-json")),
 			)
 			if err != nil {
 				errTotal.Add(1)
@@ -63,17 +61,13 @@ func main() {
 			}
 			defer c.Close()
 
-			st, err := c.NewStream(ctx, &grpc.StreamDesc{
-				StreamName:    "Stream",
-				ServerStreams: true,
-				ClientStreams: true,
-			}, controlStreamMethod)
+			st, err := v1.NewControlServiceClient(c).Stream(ctx)
 			if err != nil {
 				errTotal.Add(1)
 				return
 			}
 
-			if err := st.SendMsg(protocol.NewEnvelope(protocol.TypeRegister, *slaveID, "", nil)); err != nil {
+			if err := st.Send(transport.ToProto(protocol.NewEnvelope(protocol.TypeRegister, *slaveID, "", nil))); err != nil {
 				errTotal.Add(1)
 				return
 			}
@@ -81,7 +75,7 @@ func main() {
 			localLat := make([]time.Duration, 0, *msgs)
 			for j := 0; j < *msgs; j++ {
 				t0 := time.Now()
-				if err := st.SendMsg(protocol.NewEnvelope(protocol.TypeHearthbeat, *slaveID, "", nil)); err != nil {
+				if err := st.Send(transport.ToProto(protocol.NewEnvelope(protocol.TypeHearthbeat, *slaveID, "", nil))); err != nil {
 					errTotal.Add(1)
 					break
 				}
