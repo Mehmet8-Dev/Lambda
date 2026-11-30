@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package lambda.control.v1;
+
+option go_package = "github.com/Mehmet8-Dev/Lambda/api/control/v1";
+
+service ControlService {
+    rpc Stream(stream Envelope) returns (stream Envelope);
+}
+
+message Envelope {
+    string id = 1;
+    string correlation_id = 2;
+    MessageType type = 3;
+    string topic = 4;
+    string sender_id = 5;
+    int64 timestamp = 6;
+    map<string, string> headers = 7;
+    bytes payload = 8;
+}
+
+enum MessageType {
+    MESSAGE_TYPE_UNSPECIFIED = 0;
+    REGISTER = 1;
+    HEARTBEAT = 2;
+    PUBLISH = 3;
+    TASK = 4;
+    RESULT = 5;
+    ACK = 6;
+    ERROR = 7;
+}
