@@ -23,7 +23,6 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/peer"
 )
 
 func main() {
@@ -85,23 +84,16 @@ func main() {
 
 	handler := &transport.MasterStreamHandler{
 		Broker: broker,
-		OnRecv: func(slaveID string, env protocol.Envelope) {
+		OnRecv: func(slaveID, peerAddr string, env protocol.Envelope) {
 			switch env.Type {
 			case protocol.TypeRegister:
 				if err := tracker.OnRegister(ctx, slaveID); err != nil {
 					log.Printf("[master] register db error slave=%s: %v", slaveID, err)
 					return
 				}
-				peerAddr := env.Headers["peer_addr"]
-				if peerAddr == "" {
-					if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
-						peerAddr = p.Addr.String()
-					}
-				}
 				_ = store.UpsertPeer(ctx, slaveID, peerAddr, env.Headers["capabilities"])
 				_ = store.LogAudit(ctx, slaveID, "register", "ok", peerAddr)
 
-				// Send active peer list back to the newly registered slave for peer discovery.
 				if peers, err := store.ListPeers(ctx); err == nil {
 					if raw, err := json.Marshal(peers); err == nil {
 						ack := protocol.NewEnvelope(protocol.TypeAck, "master", "slave."+slaveID, raw)
@@ -119,19 +111,20 @@ func main() {
 					log.Printf("[master] heartbeat db error slave=%s: %v", slaveID, err)
 				}
 			case protocol.TypeResult:
+				exporter.TasksDispatched.Add(1)
 				if env.CorrID != "" {
 					_ = store.UpdateTaskResult(ctx, env.CorrID, "completed", env.Payload)
 					_ = store.LogAudit(ctx, slaveID, "task_result", "completed", env.CorrID)
 				}
 			default:
-				log.Printf("[master] recv from=%s type=%s topic=%s", slaveID, env.Type, env.Topic)
+				log.Printf("[master] recv from=%s peer=%s type=%s topic=%s", slaveID, peerAddr, env.Type, env.Topic)
 			}
 		},
 	}
 	transport.RegisterControlService(grpcServer, handler)
 
 	go func() {
-		log.Printf("[master] listening on %s (mTLS)", *addr)
+		log.Printf("[master] listening on %s (mTLS + Protobuf)", *addr)
 		if err := grpcServer.Serve(lis); err != nil {
 			log.Printf("[master] serve error: %v", err)
 		}
