@@ -35,6 +35,13 @@ type TaskRecord struct {
 	Payload []byte
 }
 
+type PeerRecord struct {
+	SlaveID      string
+	Addr         string
+	Capabilities string
+	UpdatedAt    time.Time
+}
+
 type Store interface {
 	Migrate(ctx context.Context) error
 	UpsertSlave(ctx context.Context, id, status string) error
@@ -43,6 +50,9 @@ type Store interface {
 	ListAliveSlaves(ctx context.Context) ([]SlaveRecord, error)
 	ClaimPendingTasks(ctx context.Context, limit int) ([]TaskRecord, error)
 	UpdateTaskResult(ctx context.Context, id, status string, result []byte) error
+	UpsertPeer(ctx context.Context, slaveID, addr, capabilities string) error
+	ListPeers(ctx context.Context) ([]PeerRecord, error)
+	LogAudit(ctx context.Context, slaveID, action, status, detail string) error
 	QueryPGStats(ctx context.Context) (activeConns int, replicationLagBytes int64, err error)
 	Close() error
 }
@@ -207,6 +217,46 @@ UPDATE tasks
 SET status = $2, result = $3, updated_at = NOW()
 WHERE id = $1;`
 	_, err := s.writeDB().ExecContext(ctx, q, id, status, result)
+	return err
+}
+
+func (s *PostgresStore) UpsertPeer(ctx context.Context, slaveID, addr, capabilities string) error {
+	const q = `
+INSERT INTO slave_peers (slave_id, addr, capabilities, updated_at)
+VALUES ($1, $2, $3, NOW())
+ON CONFLICT (slave_id) DO UPDATE
+SET addr = EXCLUDED.addr, capabilities = EXCLUDED.capabilities, updated_at = NOW();`
+	_, err := s.writeDB().ExecContext(ctx, q, slaveID, addr, capabilities)
+	return err
+}
+
+func (s *PostgresStore) ListPeers(ctx context.Context) ([]PeerRecord, error) {
+	const q = `
+SELECT p.slave_id, p.addr, p.capabilities, p.updated_at
+FROM slave_peers p
+JOIN slaves s ON s.id = p.slave_id
+WHERE s.status = 'online'
+ORDER BY p.updated_at DESC;`
+	rows, err := s.replica.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PeerRecord
+	for rows.Next() {
+		var r PeerRecord
+		if err := rows.Scan(&r.SlaveID, &r.Addr, &r.Capabilities, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) LogAudit(ctx context.Context, slaveID, action, status, detail string) error {
+	const q = `INSERT INTO audit_logs (slave_id, action, status, detail) VALUES ($1, $2, $3, $4);`
+	_, err := s.writeDB().ExecContext(ctx, q, slaveID, action, status, detail)
 	return err
 }
 
