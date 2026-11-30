@@ -74,3 +74,16 @@ func TestBrokerConcurrentPublishAndClose(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestBrokerCountsDroppedMessages(t *testing.T) {
+	b := NewBroker()
+	s := NewSession("slave-1", 1)
+	b.Register(s)
+	defer b.Unregister(s)
+	// Fill the bounded queue, then verify the next non-blocking delivery is tracked.
+	b.Publish(*protocol.NewEnvelope(protocol.TypeTask, "master", "all", nil))
+	b.Publish(*protocol.NewEnvelope(protocol.TypeTask, "master", "all", nil))
+	if b.DroppedCount() != 1 {
+		t.Fatalf("dropped=%d, want 1", b.DroppedCount())
+	}
+}

@@ -3,6 +3,7 @@ package connection
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
@@ -61,6 +62,7 @@ type Broker struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
 	topics   map[string]map[string]*Session
+	dropped  atomic.Uint64
 }
 
 func NewBroker() *Broker {
@@ -139,10 +141,16 @@ func (b *Broker) Publish(env protocol.Envelope) int {
 	for _, s := range targets {
 		if s.Send(env) {
 			delivered++
+		} else {
+			b.dropped.Add(1)
 		}
 	}
 	return delivered
 }
+
+// DroppedCount reports messages rejected because a subscriber was unavailable
+// or its bounded send queue was full.
+func (b *Broker) DroppedCount() uint64 { return b.dropped.Load() }
 
 func (b *Broker) subscribeLocked(s *Session, topic string) {
 	subs, ok := b.topics[topic]
