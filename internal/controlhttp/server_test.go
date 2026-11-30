@@ -21,9 +21,9 @@ type mockStore struct {
 	pgErr  error
 }
 
-func (m *mockStore) Migrate(context.Context) error                        { return nil }
-func (m *mockStore) UpsertSlave(context.Context, string, string) error    { return nil }
-func (m *mockStore) UpdateHeartbeat(context.Context, string) error        { return nil }
+func (m *mockStore) Migrate(context.Context) error                     { return nil }
+func (m *mockStore) UpsertSlave(context.Context, string, string) error { return nil }
+func (m *mockStore) UpdateHeartbeat(context.Context, string) error     { return nil }
 func (m *mockStore) MarkOfflineStale(context.Context, time.Duration) (int64, error) {
 	return 0, nil
 }
@@ -33,9 +33,14 @@ func (m *mockStore) ListAliveSlaves(context.Context) ([]storage.SlaveRecord, err
 func (m *mockStore) ClaimPendingTasks(context.Context, int) ([]storage.TaskRecord, error) {
 	return nil, nil
 }
-func (m *mockStore) UpdateTaskResult(context.Context, string, string, []byte) error { return nil }
-func (m *mockStore) UpsertPeer(context.Context, string, string, string) error       { return nil }
-func (m *mockStore) ListPeers(context.Context) ([]storage.PeerRecord, error)        { return nil, nil }
+func (m *mockStore) AcknowledgeTask(context.Context, string, string) (bool, error) { return true, nil }
+func (m *mockStore) CompleteTask(context.Context, string, string, string, []byte) (bool, error) {
+	return true, nil
+}
+func (m *mockStore) ReleaseTask(context.Context, string, string) error        { return nil }
+func (m *mockStore) RequeueExpiredTasks(context.Context, int) (int64, error)  { return 0, nil }
+func (m *mockStore) UpsertPeer(context.Context, string, string, string) error { return nil }
+func (m *mockStore) ListPeers(context.Context) ([]storage.PeerRecord, error)  { return nil, nil }
 func (m *mockStore) LogAudit(context.Context, string, string, string, string) error {
 	return nil
 }
@@ -70,9 +75,11 @@ func (m *mockStore) Close() error { return nil }
 func newTestMux(store storage.Store) *http.ServeMux {
 	mux := http.NewServeMux()
 	policy := authorization.NewPolicy("ping", "health_check", "sys_info")
-	NewServer(store, policy).RegisterRoutes(mux)
+	NewServer(store, policy).WithBearerToken("test-token").RegisterRoutes(mux)
 	return mux
 }
+
+func authorize(req *http.Request) { req.Header.Set("Authorization", "Bearer test-token") }
 
 func TestHealthz(t *testing.T) {
 	store := &mockStore{}
@@ -93,6 +100,16 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
+func TestAPIsRequireBearerToken(t *testing.T) {
+	mux := newTestMux(&mockStore{})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/slaves", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+}
+
 func TestListSlaves(t *testing.T) {
 	store := &mockStore{
 		slaves: []storage.SlaveRecord{{ID: "slave-01", Status: "online", LastSeen: time.Now().UTC()}},
@@ -100,6 +117,7 @@ func TestListSlaves(t *testing.T) {
 	mux := newTestMux(store)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/slaves", nil)
+	authorize(req)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -122,6 +140,7 @@ func TestCreateAndGetTask(t *testing.T) {
 
 	// Forbidden action
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"slave_id":"slave-01","action":"rm_rf"}`))
+	authorize(req)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
@@ -130,6 +149,7 @@ func TestCreateAndGetTask(t *testing.T) {
 
 	// Missing fields
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"slave_id":"slave-01"}`))
+	authorize(req)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -138,6 +158,7 @@ func TestCreateAndGetTask(t *testing.T) {
 
 	// Valid task
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"slave_id":"slave-01","action":"sys_info"}`))
+	authorize(req)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -154,6 +175,7 @@ func TestCreateAndGetTask(t *testing.T) {
 
 	// Get created task
 	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+taskID, nil)
+	authorize(getReq)
 	getRec := httptest.NewRecorder()
 	mux.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusOK {
@@ -169,6 +191,7 @@ func TestCreateAndGetTask(t *testing.T) {
 
 	// Not found
 	notFoundReq := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/task-missing", nil)
+	authorize(notFoundReq)
 	notFoundRec := httptest.NewRecorder()
 	mux.ServeHTTP(notFoundRec, notFoundReq)
 	if notFoundRec.Code != http.StatusNotFound {

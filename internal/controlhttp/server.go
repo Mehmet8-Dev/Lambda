@@ -3,20 +3,35 @@ package controlhttp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
+	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
 )
 
 type Server struct {
-	store  storage.Store
-	policy *authorization.Policy
+	store       storage.Store
+	policy      *authorization.Policy
+	scheduler   *scheduler.Scheduler
+	bearerToken string
+}
+
+func (s *Server) WithBearerToken(token string) *Server {
+	s.bearerToken = strings.TrimSpace(token)
+	return s
+}
+
+func (s *Server) WithScheduler(scheduler *scheduler.Scheduler) *Server {
+	s.scheduler = scheduler
+	return s
 }
 
 func NewServer(store storage.Store, policy *authorization.Policy) *Server {
@@ -25,9 +40,67 @@ func NewServer(store storage.Store, policy *authorization.Policy) *Server {
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.HandleFunc("GET /api/v1/slaves", s.handleListSlaves)
-	mux.HandleFunc("POST /api/v1/tasks", s.handleCreateTask)
-	mux.HandleFunc("GET /api/v1/tasks/{id}", s.handleGetTask)
+	mux.Handle("GET /api/v1/slaves", s.requireAuth(http.HandlerFunc(s.handleListSlaves)))
+	mux.Handle("POST /api/v1/tasks", s.requireAuth(http.HandlerFunc(s.handleCreateTask)))
+	mux.Handle("GET /api/v1/tasks/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTask)))
+	mux.Handle("POST /api/v1/shards", s.requireAuth(http.HandlerFunc(s.handleCreateShards)))
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.bearerToken == "" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "control API is not configured"})
+			return
+		}
+		provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.bearerToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type createShardsRequest struct {
+	JobID      string            `json:"job_id"`
+	Action     string            `json:"action"`
+	Capability string            `json:"capability,omitempty"`
+	Chunks     []json.RawMessage `json:"chunks"`
+}
+
+func (s *Server) handleCreateShards(w http.ResponseWriter, r *http.Request) {
+	if s.scheduler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scheduler unavailable"})
+		return
+	}
+	var req createShardsRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	if req.JobID == "" || req.Action == "" || len(req.Chunks) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "job_id, action and non-empty chunks are required"})
+		return
+	}
+	// Authorization is action-based. A synthetic target keeps the same allowlist
+	// semantics used for single-slave task creation.
+	if err := s.policy.Authorize("shard", req.Action); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	chunks := make([][]byte, len(req.Chunks))
+	for i := range req.Chunks {
+		chunks[i] = req.Chunks[i]
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	n, err := s.scheduler.SplitAndDispatchForCapabilities(ctx, s.store, req.JobID, req.Action, req.Capability, chunks)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"job_id": req.JobID, "tasks": n, "status": "pending"})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
