@@ -28,4 +28,6 @@ enum MessageType {
     RESULT = 5;
     ACK = 6;
     ERROR = 7;
+    SUBSCRIBE = 8;
+    UNSUBSCRIBE = 9;
 }

@@ -32,6 +32,8 @@ const (
 	MessageType_RESULT                   MessageType = 5
 	MessageType_ACK                      MessageType = 6
 	MessageType_ERROR                    MessageType = 7
+	MessageType_SUBSCRIBE                MessageType = 8
+	MessageType_UNSUBSCRIBE              MessageType = 9
 )
 
 // Enum value maps for MessageType.
@@ -45,6 +47,8 @@ var (
 		5: "RESULT",
 		6: "ACK",
 		7: "ERROR",
+		8: "SUBSCRIBE",
+		9: "UNSUBSCRIBE",
 	}
 	MessageType_value = map[string]int32{
 		"MESSAGE_TYPE_UNSPECIFIED": 0,
@@ -55,6 +59,8 @@ var (
 		"RESULT":                   5,
 		"ACK":                      6,
 		"ERROR":                    7,
+		"SUBSCRIBE":                8,
+		"UNSUBSCRIBE":              9,
 	}
 )
 
@@ -201,7 +207,7 @@ const file_api_control_v1_control_proto_rawDesc = "" +
 	"\apayload\x18\b \x01(\fR\apayload\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x7f\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x9f\x01\n" +
 	"\vMessageType\x12\x1c\n" +
 	"\x18MESSAGE_TYPE_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bREGISTER\x10\x01\x12\r\n" +
@@ -211,7 +217,9 @@ const file_api_control_v1_control_proto_rawDesc = "" +
 	"\n" +
 	"\x06RESULT\x10\x05\x12\a\n" +
 	"\x03ACK\x10\x06\x12\t\n" +
-	"\x05ERROR\x10\a2X\n" +
+	"\x05ERROR\x10\a\x12\r\n" +
+	"\tSUBSCRIBE\x10\b\x12\x0f\n" +
+	"\vUNSUBSCRIBE\x10\t2X\n" +
 	"\x0eControlService\x12F\n" +
 	"\x06Stream\x12\x1b.lambda.control.v1.Envelope\x1a\x1b.lambda.control.v1.Envelope(\x010\x01B.Z,github.com/Mehmet8-Dev/Lambda/api/control/v1b\x06proto3"
 
