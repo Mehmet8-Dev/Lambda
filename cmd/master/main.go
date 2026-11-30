@@ -2,25 +2,33 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"log"
 	"net"
+	"net/http"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
+	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
+	"github.com/Mehmet8-Dev/Lambda/internal/metrics"
+	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
 	"github.com/Mehmet8-Dev/Lambda/internal/telemetry"
 	"github.com/Mehmet8-Dev/Lambda/internal/transport"
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 )
 
 func main() {
-	addr := flag.String("addr", ":8443", "listen address")
+	addr := flag.String("addr", ":8443", "gRPC listen address")
+	metricsAddr := flag.String("metrics-addr", ":9090", "Prometheus /metrics listen address")
 	cert := flag.String("cert", "certs/master.crt", "master cert")
 	key := flag.String("key", "certs/master.key", "master key")
 	ca := flag.String("ca", "certs/ca.crt", "CA cert")
@@ -42,8 +50,26 @@ func main() {
 		log.Fatalf("storage migrate: %v", err)
 	}
 
+	broker := connection.NewBroker()
+	policy := authorization.NewPolicy("ping", "health_check", "sys_info")
+	sched := scheduler.NewScheduler(broker, policy, 256, 4)
+	sched.Start(ctx)
+	defer sched.Stop()
+	go sched.StartDBPoller(ctx, store, 2*time.Second)
+
 	tracker := telemetry.NewHeartbeatTracker(store, *hbTTL)
 	go tracker.StartSweeper(ctx, 15*time.Second)
+
+	exporter := metrics.NewExporter(store)
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", exporter)
+	metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux}
+	go func() {
+		log.Printf("[master] metrics listening on %s/metrics", *metricsAddr)
+		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[master] metrics server error: %v", err)
+		}
+	}()
 
 	tlsCfg, err := authentication.LoadMasterTLSConfig(*cert, *key, *ca)
 	if err != nil {
@@ -55,7 +81,6 @@ func main() {
 		log.Fatalf("listen %s: %v", *addr, err)
 	}
 
-	broker := connection.NewBroker()
 	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
 
 	handler := &transport.MasterStreamHandler{
@@ -65,10 +90,38 @@ func main() {
 			case protocol.TypeRegister:
 				if err := tracker.OnRegister(ctx, slaveID); err != nil {
 					log.Printf("[master] register db error slave=%s: %v", slaveID, err)
+					return
+				}
+				peerAddr := env.Headers["peer_addr"]
+				if peerAddr == "" {
+					if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
+						peerAddr = p.Addr.String()
+					}
+				}
+				_ = store.UpsertPeer(ctx, slaveID, peerAddr, env.Headers["capabilities"])
+				_ = store.LogAudit(ctx, slaveID, "register", "ok", peerAddr)
+
+				// Send active peer list back to the newly registered slave for peer discovery.
+				if peers, err := store.ListPeers(ctx); err == nil {
+					if raw, err := json.Marshal(peers); err == nil {
+						ack := protocol.NewEnvelope(protocol.TypeAck, "master", "slave."+slaveID, raw)
+						ack.Headers = map[string]string{"event": "peer_list"}
+						broker.Publish(*ack)
+					}
 				}
 			case protocol.TypeHearthbeat:
+				exporter.HeartbeatsTotal.Add(1)
 				if err := tracker.OnHeartbeat(ctx, slaveID); err != nil {
+					if errors.Is(err, telemetry.ErrRateLimited) {
+						exporter.HeartbeatsLimited.Add(1)
+						return
+					}
 					log.Printf("[master] heartbeat db error slave=%s: %v", slaveID, err)
+				}
+			case protocol.TypeResult:
+				if env.CorrID != "" {
+					_ = store.UpdateTaskResult(ctx, env.CorrID, "completed", env.Payload)
+					_ = store.LogAudit(ctx, slaveID, "task_result", "completed", env.CorrID)
 				}
 			default:
 				log.Printf("[master] recv from=%s type=%s topic=%s", slaveID, env.Type, env.Topic)
@@ -86,5 +139,6 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("[master] shutting down...")
+	_ = metricsSrv.Shutdown(context.Background())
 	grpcServer.GracefulStop()
 }
