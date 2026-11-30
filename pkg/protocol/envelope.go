@@ -9,13 +9,15 @@ import (
 type MessageType string
 
 const (
-	TypeRegister   MessageType = "register"
-	TypeHearthbeat MessageType = "heartbeat"
-	TypePublish    MessageType = "publish"
-	TypeTask       MessageType = "task"
-	TypeResult     MessageType = "result"
-	TypeAck        MessageType = "ack"
-	TypeError      MessageType = "error"
+	TypeRegister    MessageType = "register"
+	TypeSubscribe   MessageType = "subscribe"
+	TypeUnsubscribe MessageType = "unsubscribe"
+	TypeHearthbeat  MessageType = "heartbeat"
+	TypePublish     MessageType = "publish"
+	TypeTask        MessageType = "task"
+	TypeResult      MessageType = "result"
+	TypeAck         MessageType = "ack"
+	TypeError       MessageType = "error"
 )
 
 type Envelope struct {
