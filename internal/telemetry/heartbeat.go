@@ -20,6 +20,7 @@ type HeartbeatTracker struct {
 	limiters map[string]*rate.Limiter
 	rps      rate.Limit
 	burst    int
+	OnStale  func()
 }
 
 func NewHeartbeatTracker(store storage.Store, ttl time.Duration) *HeartbeatTracker {
@@ -77,6 +78,9 @@ func (h *HeartbeatTracker) StartSweeper(ctx context.Context, interval time.Durat
 			}
 			if n > 0 {
 				log.Printf("[telemetry] marked %d stale slave(s) offline", n)
+				if h.OnStale != nil {
+					h.OnStale()
+				}
 			}
 		}
 	}
