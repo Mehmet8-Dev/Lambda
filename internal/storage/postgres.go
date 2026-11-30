@@ -35,6 +35,17 @@ type TaskRecord struct {
 	Payload []byte
 }
 
+type TaskDetail struct {
+	ID        string    `json:"id"`
+	SlaveID   string    `json:"slave_id"`
+	Action    string    `json:"action"`
+	Payload   []byte    `json:"payload,omitempty"`
+	Status    string    `json:"status"`
+	Result    []byte    `json:"result,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type PeerRecord struct {
 	SlaveID      string
 	Addr         string
@@ -54,6 +65,8 @@ type Store interface {
 	ListPeers(ctx context.Context) ([]PeerRecord, error)
 	LogAudit(ctx context.Context, slaveID, action, status, detail string) error
 	QueryPGStats(ctx context.Context) (activeConns int, replicationLagBytes int64, err error)
+	CreateTask(ctx context.Context, id, slaveID, action string, payload []byte) error
+	GetTask(ctx context.Context, id string) (TaskDetail, error)
 	Close() error
 }
 
@@ -218,6 +231,27 @@ SET status = $2, result = $3, updated_at = NOW()
 WHERE id = $1;`
 	_, err := s.writeDB().ExecContext(ctx, q, id, status, result)
 	return err
+}
+
+func (s *PostgresStore) CreateTask(ctx context.Context, id, slaveID, action string, payload []byte) error {
+	const q = `
+	INSERT INTO tasks (id, slave_id, action, payload, status)
+	VALUES ($1, $2, $3, $4, 'pending');`
+	_, err := s.writeDB().ExecContext(ctx, q, id, slaveID, action, payload)
+	return err
+}
+
+func (s *PostgresStore) GetTask(ctx context.Context, id string) (TaskDetail, error) {
+	const q = `
+	SELECT id, slave_id, action, payload, status, result, created_at, updated_at
+	FROM tasks
+	WHERE id = $1;`
+	var t TaskDetail
+	err := s.replica.QueryRowContext(ctx, q, id).Scan(
+		&t.ID, &t.SlaveID, &t.Action, &t.Payload,
+		&t.Status, &t.Result, &t.CreatedAt, &t.UpdatedAt,
+	)
+	return t, err
 }
 
 func (s *PostgresStore) UpsertPeer(ctx context.Context, slaveID, addr, capabilities string) error {
