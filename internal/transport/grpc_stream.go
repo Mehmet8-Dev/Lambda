@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"time"
 
 	v1 "github.com/Mehmet8-Dev/Lambda/api/control/v1"
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
@@ -87,6 +89,12 @@ func (h *MasterStreamHandler) Stream(stream v1.ControlService_StreamServer) erro
 			return err
 		}
 		env := FromProto(pbEnv)
+		if env.SenderID != sess.ID {
+			return fmt.Errorf("sender identity %q does not match authenticated session %q", env.SenderID, sess.ID)
+		}
+		if env.Timestamp == 0 || time.Since(time.Unix(0, env.Timestamp)).Abs() > 5*time.Minute {
+			return errors.New("message timestamp outside permitted clock skew")
+		}
 		if h.Codec != nil && h.Codec.Enabled && len(env.Payload) > 0 {
 			aad := []byte(env.SenderID + ":" + string(env.Type))
 			pt, err := h.Codec.Decrypt(env.Payload, aad)
@@ -96,7 +104,28 @@ func (h *MasterStreamHandler) Stream(stream v1.ControlService_StreamServer) erro
 			env.Payload = pt
 		}
 		if env.Type == pkgproto.TypePublish && env.Topic != "" {
+			if !strings.HasPrefix(env.Topic, "user.") {
+				return fmt.Errorf("publish to protected topic %q denied", env.Topic)
+			}
 			h.Broker.Publish(env)
+		}
+		if env.Type == pkgproto.TypeSubscribe && env.Topic != "" {
+			if !strings.HasPrefix(env.Topic, "user.") {
+				return fmt.Errorf("subscription to protected topic %q denied", env.Topic)
+			}
+			if err := h.Broker.Subscribe(sess.ID, env.Topic); err != nil {
+				return fmt.Errorf("subscribe %q: %w", env.Topic, err)
+			}
+			ack := pkgproto.NewEnvelope(pkgproto.TypeAck, "master", "slave."+sess.ID, nil)
+			ack.Headers = map[string]string{"event": "subscribed", "topic": env.Topic}
+			h.Broker.Publish(*ack)
+		}
+		if env.Type == pkgproto.TypeUnsubscribe && env.Topic != "" {
+			// Built-in delivery topics cannot be removed by a remote client.
+			if env.Topic == "all" || env.Topic == "slave."+sess.ID {
+				return fmt.Errorf("cannot unsubscribe from required topic %q", env.Topic)
+			}
+			h.Broker.Unsubscribe(sess.ID, env.Topic)
 		}
 		if h.OnRecv != nil {
 			h.OnRecv(sess.ID, peerAddr, env)
@@ -144,6 +173,10 @@ func toProtoType(t pkgproto.MessageType) v1.MessageType {
 	switch t {
 	case pkgproto.TypeRegister:
 		return v1.MessageType_REGISTER
+	case pkgproto.TypeSubscribe:
+		return v1.MessageType_SUBSCRIBE
+	case pkgproto.TypeUnsubscribe:
+		return v1.MessageType_UNSUBSCRIBE
 	case pkgproto.TypeHearthbeat:
 		return v1.MessageType_HEARTBEAT
 	case pkgproto.TypePublish:
@@ -165,6 +198,10 @@ func fromProtoType(t v1.MessageType) pkgproto.MessageType {
 	switch t {
 	case v1.MessageType_REGISTER:
 		return pkgproto.TypeRegister
+	case v1.MessageType_SUBSCRIBE:
+		return pkgproto.TypeSubscribe
+	case v1.MessageType_UNSUBSCRIBE:
+		return pkgproto.TypeUnsubscribe
 	case v1.MessageType_HEARTBEAT:
 		return pkgproto.TypeHearthbeat
 	case v1.MessageType_PUBLISH:
