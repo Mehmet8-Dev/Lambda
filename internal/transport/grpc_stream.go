@@ -2,105 +2,41 @@ package transport
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 
+	v1 "github.com/Mehmet8-Dev/Lambda/api/control/v1"
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
 	"github.com/Mehmet8-Dev/Lambda/internal/protocol"
 	pkgproto "github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/peer"
 )
 
-const jsonCodecName = "Lambda-json"
-
-func init() {
-	encoding.RegisterCodec(jsonCodec{})
-}
-
-type jsonCodec struct{}
-
-func (jsonCodec) Marshal(v any) ([]byte, error)      { return json.Marshal(v) }
-func (jsonCodec) Unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
-func (jsonCodec) Name() string                       { return jsonCodecName }
-
-type ControlStream interface {
-	Send(*pkgproto.Envelope) error
-	Recv() (*pkgproto.Envelope, error)
-	Context() context.Context
-}
-
-type serverStreamWrapper struct {
-	grpc.ServerStream
-}
-
-func (s *serverStreamWrapper) Send(m *pkgproto.Envelope) error {
-	return s.ServerStream.SendMsg(m)
-}
-
-func (s *serverStreamWrapper) Recv() (*pkgproto.Envelope, error) {
-	out := new(pkgproto.Envelope)
-	if err := s.ServerStream.RecvMsg(out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-type clientStreamWrapper struct {
-	grpc.ClientStream
-}
-
-func (c *clientStreamWrapper) Send(m *pkgproto.Envelope) error {
-	return c.ClientStream.SendMsg(m)
-}
-
-func (c *clientStreamWrapper) Recv() (*pkgproto.Envelope, error) {
-	out := new(pkgproto.Envelope)
-	if err := c.ClientStream.RecvMsg(out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-type ControlServiceServer interface{}
-
 type MasterStreamHandler struct {
+	v1.UnimplementedControlServiceServer
 	Broker *connection.Broker
 	Codec  *protocol.PayloadCodec
-	OnRecv func(slaveID string, env pkgproto.Envelope)
+	OnRecv func(slaveID, peerAddr string, env pkgproto.Envelope)
 }
 
 func RegisterControlService(s *grpc.Server, h *MasterStreamHandler) {
-	sd := grpc.ServiceDesc{
-		ServiceName: "lambda.control.v1.ControlService",
-		HandlerType: (*ControlServiceServer)(nil),
-		Streams: []grpc.StreamDesc{
-			{
-				StreamName:    "Stream",
-				Handler:       h.handleStream,
-				ServerStreams: true,
-				ClientStreams: true,
-			},
-		},
-	}
-	s.RegisterService(&sd, h)
+	v1.RegisterControlServiceServer(s, h)
 }
 
-func (h *MasterStreamHandler) handleStream(_ any, stream grpc.ServerStream) error {
-	cs := &serverStreamWrapper{ServerStream: stream}
-
-	first, err := cs.Recv()
+func (h *MasterStreamHandler) Stream(stream v1.ControlService_StreamServer) error {
+	firstPB, err := stream.Recv()
 	if err != nil {
 		return err
 	}
+	first := FromProto(firstPB)
 	if first.Type != pkgproto.TypeRegister || first.SenderID == "" {
 		return errors.New("first message must be register with sender_id")
 	}
 
-	certID, err := authentication.ExtractSlaveID(cs.Context())
+	certID, err := authentication.ExtractSlaveID(stream.Context())
 	if err != nil {
 		return fmt.Errorf("mTLS identity verification failed: %w", err)
 	}
@@ -108,14 +44,25 @@ func (h *MasterStreamHandler) handleStream(_ any, stream grpc.ServerStream) erro
 		return fmt.Errorf("certificate identity %q does not match sender_id %q", certID, first.SenderID)
 	}
 
+	peerAddr := first.Headers["peer_addr"]
+	if peerAddr == "" {
+		if p, ok := peer.FromContext(stream.Context()); ok && p.Addr != nil {
+			peerAddr = p.Addr.String()
+		}
+	}
+
 	sess := connection.NewSession(first.SenderID, 64)
 	h.Broker.Register(sess)
 	defer h.Broker.Unregister(sess)
 
+	if h.OnRecv != nil {
+		h.OnRecv(sess.ID, peerAddr, first)
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
 		for env := range sess.SendCh {
-			if err := cs.Send(&env); err != nil {
+			if err := stream.Send(ToProto(&env)); err != nil {
 				errCh <- err
 				return
 			}
@@ -123,18 +70,19 @@ func (h *MasterStreamHandler) handleStream(_ any, stream grpc.ServerStream) erro
 	}()
 
 	for {
-		env, err := cs.Recv()
+		pbEnv, err := stream.Recv()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err
 		}
+		env := FromProto(pbEnv)
 		if env.Type == pkgproto.TypePublish && env.Topic != "" {
-			h.Broker.Publish(*env)
+			h.Broker.Publish(env)
 		}
 		if h.OnRecv != nil {
-			h.OnRecv(sess.ID, *env)
+			h.OnRecv(sess.ID, peerAddr, env)
 		}
 		select {
 		case wErr := <-errCh:
@@ -143,3 +91,79 @@ func (h *MasterStreamHandler) handleStream(_ any, stream grpc.ServerStream) erro
 		}
 	}
 }
+
+// ToProto converts internal Envelope to generated Protobuf v1.Envelope.
+func ToProto(e *pkgproto.Envelope) *v1.Envelope {
+	return &v1.Envelope{
+		Id:            e.ID,
+		CorrelationId: e.CorrID,
+		Type:          toProtoType(e.Type),
+		Topic:         e.Topic,
+		SenderId:      e.SenderID,
+		Timestamp:     e.Timestamp,
+		Headers:       e.Headers,
+		Payload:       e.Payload,
+	}
+}
+
+// FromProto converts generated Protobuf v1.Envelope to internal Envelope.
+func FromProto(e *v1.Envelope) pkgproto.Envelope {
+	if e == nil {
+		return pkgproto.Envelope{}
+	}
+	return pkgproto.Envelope{
+		ID:        e.Id,
+		CorrID:    e.CorrelationId,
+		Type:      fromProtoType(e.Type),
+		Topic:     e.Topic,
+		SenderID:  e.SenderId,
+		Timestamp: e.Timestamp,
+		Headers:   e.Headers,
+		Payload:   e.Payload,
+	}
+}
+
+func toProtoType(t pkgproto.MessageType) v1.MessageType {
+	switch t {
+	case pkgproto.TypeRegister:
+		return v1.MessageType_REGISTER
+	case pkgproto.TypeHearthbeat:
+		return v1.MessageType_HEARTBEAT
+	case pkgproto.TypePublish:
+		return v1.MessageType_PUBLISH
+	case pkgproto.TypeTask:
+		return v1.MessageType_TASK
+	case pkgproto.TypeResult:
+		return v1.MessageType_RESULT
+	case pkgproto.TypeAck:
+		return v1.MessageType_ACK
+	case pkgproto.TypeError:
+		return v1.MessageType_ERROR
+	default:
+		return v1.MessageType_MESSAGE_TYPE_UNSPECIFIED
+	}
+}
+
+func fromProtoType(t v1.MessageType) pkgproto.MessageType {
+	switch t {
+	case v1.MessageType_REGISTER:
+		return pkgproto.TypeRegister
+	case v1.MessageType_HEARTBEAT:
+		return pkgproto.TypeHearthbeat
+	case v1.MessageType_PUBLISH:
+		return pkgproto.TypePublish
+	case v1.MessageType_TASK:
+		return pkgproto.TypeTask
+	case v1.MessageType_RESULT:
+		return pkgproto.TypeResult
+	case v1.MessageType_ACK:
+		return pkgproto.TypeAck
+	case v1.MessageType_ERROR:
+		return pkgproto.TypeError
+	default:
+		return ""
+	}
+}
+
+// Keep unused context import check clean if needed.
+var _ = context.Background
