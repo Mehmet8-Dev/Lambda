@@ -1,24 +1,23 @@
 package transport
 
 import (
-	 "context"
-	 "crypto/tls"
-	 "crypto/x509"
-	 "errors"
-	 "fmt"
-	 "net"
-	 "os"
-	 "time"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"time"
 )
 
 type DNSConfig struct {
 	ResolverAddr string
-	Timeout time.Duration
-	StaticMap map[string]string
-
+	Timeout      time.Duration
+	StaticMap    map[string]string
 }
 
-func NewCustomResolver(cfg DNSConfig) (*net.Resolver, error) {
+func NewCustomResolver(cfg DNSConfig) *net.Resolver {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 3 * time.Second
@@ -29,29 +28,27 @@ func NewCustomResolver(cfg DNSConfig) (*net.Resolver, error) {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-				target := adress
-				if cfg.ResolverAddr != ""{
-					target = cfg.ResolverAddr
-
-				}
-				return dialer.DialContext(ctx, "udp", target)
-		},		
+			target := address
+			if cfg.ResolverAddr != "" {
+				target = cfg.ResolverAddr
+			}
+			return dialer.DialContext(ctx, "udp", target)
+		},
 	}
 }
 
-
-func (c DNSConfig) LookupHost(ctx context.context, host string) ([]string,error) {
-	if ips, ok := c.StaticMap[host]; ok && len(ips) > 0{
-			return ips, nil
-		}  
-		return NewCustomResolver(c)LookupHost(ctx,host)
+func (c DNSConfig) LookupHost(ctx context.Context, host string) ([]string, error) {
+	if ip, ok := c.StaticMap[host]; ok && ip != "" {
+		return []string{ip}, nil
+	}
+	return NewCustomResolver(c).LookupHost(ctx, host)
 }
 
-type MTLSsConfig struct{
-		CertFile string
-		KeyFile string
-		CAFile string
-		ServerName string
+type MTLSConfig struct {
+	CertFile   string
+	KeyFile    string
+	CAFile     string
+	ServerName string
 }
 
 func (m MTLSConfig) BuildClientTLS() (*tls.Config, error) {
