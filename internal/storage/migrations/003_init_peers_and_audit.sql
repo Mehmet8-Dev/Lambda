@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS slave_peers (
+	slave_id TEXT PRIMARY KEY REFERENCES slaves(id) ON DELETE CASCADE,
+	addr TEXT NOT NULL,
+	capabilities TEXT NOT NULL DEFAULT '',
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id BIGSERIAL PRIMARY KEY,
+	slave_id TEXT NOT NULL,
+	action TEXT NOT NULL,
+	status TEXT NOT NULL,
+	detail TEXT NOT NULL DEFAULT '',
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_slave_created ON audit_logs (slave_id, created_at);
+
+CREATE TABLE IF NOT EXISTS configs (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
