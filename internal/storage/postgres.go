@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -11,10 +13,26 @@ import (
 
 const DefaultPostgresDSN = "postgres://localhost:5099/lambda?sslmode=disable"
 
+type DBConfig struct {
+	PrimaryDSN      string
+	ReplicaDSN      string
+	RequireTLS      bool
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+}
+
 type SlaveRecord struct {
 	ID       string
 	Status   string
 	LastSeen time.Time
+}
+
+type TaskRecord struct {
+	ID      string
+	SlaveID string
+	Action  string
+	Payload []byte
 }
 
 type Store interface {
@@ -23,62 +41,78 @@ type Store interface {
 	UpdateHeartbeat(ctx context.Context, id string) error
 	MarkOfflineStale(ctx context.Context, ttl time.Duration) (int64, error)
 	ListAliveSlaves(ctx context.Context) ([]SlaveRecord, error)
+	ClaimPendingTasks(ctx context.Context, limit int) ([]TaskRecord, error)
+	UpdateTaskResult(ctx context.Context, id, status string, result []byte) error
+	QueryPGStats(ctx context.Context) (activeConns int, replicationLagBytes int64, err error)
 	Close() error
 }
 
 type PostgresStore struct {
-	primary *sql.DB // write operations
-	replica *sql.DB // read-only operations
+	primary     *sql.DB
+	replica     *sql.DB
+	primaryDown atomic.Bool
 }
 
 func NewPostgresStore(primaryDSN, replicaDSN string) (*PostgresStore, error) {
-	if primaryDSN == "" {
-		primaryDSN = DefaultPostgresDSN
+	return NewPostgresStoreWithConfig(DBConfig{
+		PrimaryDSN: primaryDSN,
+		ReplicaDSN: replicaDSN,
+	})
+}
+
+func NewPostgresStoreWithConfig(cfg DBConfig) (*PostgresStore, error) {
+	if cfg.PrimaryDSN == "" {
+		cfg.PrimaryDSN = DefaultPostgresDSN
 	}
-	primary, err := sql.Open("pgx", primaryDSN)
+	if cfg.RequireTLS && strings.Contains(cfg.PrimaryDSN, "sslmode=disable") {
+		cfg.PrimaryDSN = strings.Replace(cfg.PrimaryDSN, "sslmode=disable", "sslmode=require", 1)
+	}
+	if cfg.MaxOpenConns <= 0 {
+		cfg.MaxOpenConns = 50
+	}
+	if cfg.MaxIdleConns <= 0 {
+		cfg.MaxIdleConns = 20
+	}
+	if cfg.ConnMaxLifetime <= 0 {
+		cfg.ConnMaxLifetime = 30 * time.Minute
+	}
+
+	primary, err := sql.Open("pgx", cfg.PrimaryDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open primary db: %w", err)
 	}
-	primary.SetMaxOpenConns(25)
-	primary.SetMaxIdleConns(10)
-	primary.SetConnMaxLifetime(30 * time.Minute)
+	primary.SetMaxOpenConns(cfg.MaxOpenConns)
+	primary.SetMaxIdleConns(cfg.MaxIdleConns)
+	primary.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 
 	replica := primary
-	if replicaDSN != "" && replicaDSN != primaryDSN {
-		replica, err = sql.Open("pgx", replicaDSN)
+	if cfg.ReplicaDSN != "" && cfg.ReplicaDSN != cfg.PrimaryDSN {
+		if cfg.RequireTLS && strings.Contains(cfg.ReplicaDSN, "sslmode=disable") {
+			cfg.ReplicaDSN = strings.Replace(cfg.ReplicaDSN, "sslmode=disable", "sslmode=require", 1)
+		}
+		replica, err = sql.Open("pgx", cfg.ReplicaDSN)
 		if err != nil {
 			_ = primary.Close()
 			return nil, fmt.Errorf("open replica db: %w", err)
 		}
-		replica.SetMaxOpenConns(25)
-		replica.SetMaxIdleConns(10)
-		replica.SetConnMaxLifetime(30 * time.Minute)
+		replica.SetMaxOpenConns(cfg.MaxOpenConns)
+		replica.SetMaxIdleConns(cfg.MaxIdleConns)
+		replica.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 	}
 
 	return &PostgresStore{primary: primary, replica: replica}, nil
 }
 
-func (s *PostgresStore) Migrate(ctx context.Context) error {
-	const schema = `
-CREATE TABLE IF NOT EXISTS slaves (
-	id TEXT PRIMARY KEY,
-	status TEXT NOT NULL DEFAULT 'online',
-	last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_slaves_status_last_seen ON slaves (status, last_seen);
+// writeDB returns primary, or falls back to replica if primary is marked down (fail-over).
+func (s *PostgresStore) writeDB() *sql.DB {
+	if s.primaryDown.Load() && s.replica != nil {
+		return s.replica
+	}
+	return s.primary
+}
 
-CREATE TABLE IF NOT EXISTS tasks (
-	id TEXT PRIMARY KEY,
-	slave_id TEXT NOT NULL REFERENCES slaves(id) ON DELETE CASCADE,
-	action TEXT NOT NULL,
-	payload BYTEA,
-	status TEXT NOT NULL DEFAULT 'pending',
-	result BYTEA,
-	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);`
-	_, err := s.primary.ExecContext(ctx, schema)
-	return err
+func (s *PostgresStore) Migrate(ctx context.Context) error {
+	return runMigrations(ctx, s.writeDB())
 }
 
 func (s *PostgresStore) UpsertSlave(ctx context.Context, id, status string) error {
@@ -87,7 +121,7 @@ INSERT INTO slaves (id, status, last_seen)
 VALUES ($1, $2, NOW())
 ON CONFLICT (id) DO UPDATE
 SET status = EXCLUDED.status, last_seen = NOW();`
-	_, err := s.primary.ExecContext(ctx, q, id, status)
+	_, err := s.writeDB().ExecContext(ctx, q, id, status)
 	return err
 }
 
@@ -96,7 +130,7 @@ func (s *PostgresStore) UpdateHeartbeat(ctx context.Context, id string) error {
 UPDATE slaves
 SET status = 'online', last_seen = NOW()
 WHERE id = $1;`
-	_, err := s.primary.ExecContext(ctx, q, id)
+	_, err := s.writeDB().ExecContext(ctx, q, id)
 	return err
 }
 
@@ -105,7 +139,7 @@ func (s *PostgresStore) MarkOfflineStale(ctx context.Context, ttl time.Duration)
 UPDATE slaves
 SET status = 'offline'
 WHERE status = 'online' AND last_seen < NOW() - ($1 * INTERVAL '1 millisecond');`
-	res, err := s.primary.ExecContext(ctx, q, ttl.Milliseconds())
+	res, err := s.writeDB().ExecContext(ctx, q, ttl.Milliseconds())
 	if err != nil {
 		return 0, err
 	}
@@ -133,6 +167,57 @@ ORDER BY last_seen DESC;`
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) ClaimPendingTasks(ctx context.Context, limit int) ([]TaskRecord, error) {
+	if limit <= 0 {
+		limit = 32
+	}
+	const q = `
+UPDATE tasks
+SET status = 'dispatched', updated_at = NOW()
+WHERE id IN (
+	SELECT id FROM tasks
+	WHERE status = 'pending'
+	ORDER BY created_at ASC
+	LIMIT $1
+	FOR UPDATE SKIP LOCKED
+)
+RETURNING id, slave_id, action, payload;`
+	rows, err := s.writeDB().QueryContext(ctx, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TaskRecord
+	for rows.Next() {
+		var t TaskRecord
+		if err := rows.Scan(&t.ID, &t.SlaveID, &t.Action, &t.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateTaskResult(ctx context.Context, id, status string, result []byte) error {
+	const q = `
+UPDATE tasks
+SET status = $2, result = $3, updated_at = NOW()
+WHERE id = $1;`
+	_, err := s.writeDB().ExecContext(ctx, q, id, status, result)
+	return err
+}
+
+func (s *PostgresStore) QueryPGStats(ctx context.Context) (int, int64, error) {
+	var activeConns int
+	if err := s.primary.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_stat_activity`).Scan(&activeConns); err != nil {
+		return 0, 0, err
+	}
+	var lagBytes sql.NullInt64
+	_ = s.primary.QueryRowContext(ctx, `SELECT COALESCE(MAX(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::BIGINT FROM pg_stat_replication`).Scan(&lagBytes)
+	return activeConns, lagBytes.Int64, nil
 }
 
 func (s *PostgresStore) Close() error {
