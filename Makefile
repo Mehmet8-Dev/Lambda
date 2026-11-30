@@ -1,7 +1,13 @@
-.PHONY: test proto certs build run-master run-slave bench
+.PHONY: test vet vuln proto certs build run-master run-slave bench
 
 test:
 	go test -race -count=1 ./...
+
+vet:
+	go vet ./...
+
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 proto:
 	PATH="$$PATH:$$HOME/go/bin" protoc --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative api/control/v1/control.proto
