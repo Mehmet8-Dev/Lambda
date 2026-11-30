@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -92,8 +95,10 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 		}
 	}()
 
-	// 1. Register
-	outCh <- protocol.NewEnvelope(protocol.TypeRegister, slaveID, "", nil)
+	// 1. Register with capabilities
+	reg := protocol.NewEnvelope(protocol.TypeRegister, slaveID, "", nil)
+	reg.Headers = map[string]string{"capabilities": "ping,health_check,sys_info"}
+	outCh <- reg
 	backoff.Reset()
 
 	// 2. Heartbeat producer
@@ -113,15 +118,22 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 		}
 	}()
 
-	// 3. Receive Tasks & return Results
+	// 3. Receive Tasks & Peer Discovery ACKs
 	for {
 		var env protocol.Envelope
 		if err := stream.RecvMsg(&env); err != nil {
 			return err
 		}
-		if env.Type == protocol.TypeTask {
-			log.Printf("[slave] task received id=%s payload=%s", env.ID, string(env.Payload))
-			res := protocol.NewEnvelope(protocol.TypeResult, slaveID, env.Topic, []byte("ok"))
+		switch env.Type {
+		case protocol.TypeAck:
+			if env.Headers["event"] == "peer_list" {
+				log.Printf("[slave] discovered peers: %s", string(env.Payload))
+			}
+		case protocol.TypeTask:
+			action := env.Headers["action"]
+			log.Printf("[slave] task received id=%s action=%s", env.ID, action)
+			resultPayload := handleAction(action)
+			res := protocol.NewEnvelope(protocol.TypeResult, slaveID, env.Topic, resultPayload)
 			res.CorrID = env.ID
 			select {
 			case outCh <- res:
@@ -134,5 +146,27 @@ func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config,
 			return err
 		default:
 		}
+	}
+}
+
+func handleAction(action string) []byte {
+	switch action {
+	case "ping":
+		return []byte("pong")
+	case "health_check":
+		return []byte(`{"status":"healthy"}`)
+	case "sys_info":
+		host, _ := os.Hostname()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		b, _ := json.Marshal(map[string]any{
+			"host":       host,
+			"goroutines": runtime.NumGoroutine(),
+			"heap_bytes": ms.HeapAlloc,
+			"cpus":       runtime.NumCPU(),
+		})
+		return b
+	default:
+		return []byte(`{"status":"ok"}`)
 	}
 }
