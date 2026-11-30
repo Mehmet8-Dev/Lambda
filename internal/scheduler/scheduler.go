@@ -8,7 +8,9 @@ import (
 
 	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
+	"github.com/Mehmet8-Dev/Lambda/internal/storage"
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
+	"time"
 )
 
 var ErrQueueFull = errors.New("scheduler task queue is full")
@@ -83,6 +85,38 @@ func (s *Scheduler) worker(ctx context.Context) {
 			env.ID = t.ID
 			env.Headers = map[string]string{"action": t.Action}
 			s.broker.Publish(*env)
+		}
+	}
+}
+
+// StartDBPoller periodically claims pending tasks from PostgreSQL and pushes them to the scheduler queue.
+func (s *Scheduler) StartDBPoller(ctx context.Context, store storage.Store, interval time.Duration) {
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tasks, err := store.ClaimPendingTasks(ctx, 32)
+			if err != nil {
+				log.Printf("[scheduler] db poll error: %v", err)
+				continue
+			}
+			for _, t := range tasks {
+				if err := s.Enqueue(Task{
+					ID:      t.ID,
+					SlaveID: t.SlaveID,
+					Action:  t.Action,
+					Payload: t.Payload,
+				}); err != nil {
+					log.Printf("[scheduler] enqueue %s failed: %v", t.ID, err)
+				}
+			}
 		}
 	}
 }
