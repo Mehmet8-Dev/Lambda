@@ -174,4 +174,21 @@ func TestDNSGeoAndHealthFailover(t *testing.T) {
 	if len(resp3.Answer) != 1 || resp3.Answer[0].(*dns.A).A.String() != "127.0.0.2" {
 		t.Fatalf("expected failover to 127.0.0.2, got %+v", resp3.Answer)
 	}
+
+	// Hostname advertised Edge resolves cleanly as CNAME instead of SERVFAIL
+	r.UpdateEdges([]protocol.EdgeNodeInfo{{
+		ID:        "edge-host",
+		Status:    "online",
+		Telemetry: protocol.EdgeTelemetry{Region: "eu", HTTPAddr: "eu-01.edge.example.com:443"},
+	}})
+	m4 := new(dns.Msg)
+	m4.SetQuestion("cdn.example.local.", dns.TypeA)
+	resp4, _, err := c.Exchange(m4, dnsSrv.Addr())
+	if err != nil || len(resp4.Answer) != 1 {
+		t.Fatalf("expected CNAME answer for hostname edge, err=%v resp=%+v", err, resp4)
+	}
+	cname, ok := resp4.Answer[0].(*dns.CNAME)
+	if !ok || cname.Target != "eu-01.edge.example.com." {
+		t.Fatalf("expected CNAME eu-01.edge.example.com., got %+v", resp4.Answer[0])
+	}
 }

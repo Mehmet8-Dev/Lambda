@@ -89,9 +89,21 @@ func (d *DNSServer) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if err != nil {
 		host = target.HTTPAddr
 	}
+	host = strings.TrimSpace(host)
 	ip := net.ParseIP(host)
 	if ip == nil {
-		msg.Rcode = dns.RcodeServerFailure
+		if host == "" {
+			msg.Rcode = dns.RcodeServerFailure
+			_ = w.WriteMsg(msg)
+			return
+		}
+		fqdn := dns.Fqdn(host)
+		if q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA || q.Qtype == dns.TypeCNAME || q.Qtype == dns.TypeANY {
+			msg.Answer = append(msg.Answer, &dns.CNAME{
+				Hdr:    dns.RR_Header{Name: q.Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: d.ttlSec},
+				Target: fqdn,
+			})
+		}
 		_ = w.WriteMsg(msg)
 		return
 	}

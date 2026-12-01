@@ -29,13 +29,19 @@ type EdgeTarget struct {
 	Score       float64       `json:"score"`
 }
 
+type subnetRule struct {
+	netw   *net.IPNet
+	ip     net.IP
+	region string
+}
+
 // Router manages live edge inventory from Control Plane, probes data-plane RTT,
 // and implements latency-, load-, and region-aware edge selection.
 type Router struct {
-	mu           sync.RWMutex
-	edges        map[string]protocol.EdgeNodeInfo
-	probes       map[string]probeState
-	subnetRegion map[string]string
+	mu            sync.RWMutex
+	edges         map[string]protocol.EdgeNodeInfo
+	probes        map[string]probeState
+	parsedSubnets []subnetRule
 
 	edgeTLS    bool
 	edgeClient *http.Client
@@ -63,11 +69,24 @@ func NewRouter(cfg Config) *Router {
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     60 * time.Second,
 	}
+	parsed := make([]subnetRule, 0, len(cfg.SubnetRegions))
+	for cidrOrIP, reg := range cfg.SubnetRegions {
+		key := strings.TrimSpace(cidrOrIP)
+		reg = strings.TrimSpace(reg)
+		if key == "" || reg == "" {
+			continue
+		}
+		if _, netw, err := net.ParseCIDR(key); err == nil {
+			parsed = append(parsed, subnetRule{netw: netw, region: reg})
+		} else if ip := net.ParseIP(key); ip != nil {
+			parsed = append(parsed, subnetRule{ip: ip, region: reg})
+		}
+	}
 	return &Router{
-		edges:        make(map[string]protocol.EdgeNodeInfo),
-		probes:       make(map[string]probeState),
-		subnetRegion: cfg.SubnetRegions,
-		edgeTLS:      cfg.EdgeTLS,
+		edges:         make(map[string]protocol.EdgeNodeInfo),
+		probes:        make(map[string]probeState),
+		parsedSubnets: parsed,
+		edgeTLS:       cfg.EdgeTLS,
 		edgeClient: &http.Client{
 			Timeout:   2 * time.Second,
 			Transport: edgeTransport,
@@ -80,14 +99,35 @@ func NewRouter(cfg Config) *Router {
 // UpdateEdges replaces the known edge node set (typically from Control Plane).
 func (r *Router) UpdateEdges(list []protocol.EdgeNodeInfo) {
 	next := make(map[string]protocol.EdgeNodeInfo, len(list))
+	activeAddrs := make(map[string]struct{}, len(list))
+	scheme := "http"
+	if r.edgeTLS {
+		scheme = "https"
+	}
 	for _, e := range list {
 		if e.ID != "" {
 			next[e.ID] = e
+			if e.Telemetry.HTTPAddr != "" {
+				activeAddrs[scheme+"://"+e.Telemetry.HTTPAddr] = struct{}{}
+			}
 		}
 	}
 	r.mu.Lock()
 	r.edges = next
+	for id := range r.probes {
+		if _, ok := next[id]; !ok {
+			delete(r.probes, id)
+		}
+	}
 	r.mu.Unlock()
+
+	r.proxiesMu.Lock()
+	for k := range r.proxies {
+		if _, ok := activeAddrs[k]; !ok {
+			delete(r.proxies, k)
+		}
+	}
+	r.proxiesMu.Unlock()
 }
 
 // SyncFromControlPlane fetches live edge states from Master's GET /api/v1/edges.
@@ -215,21 +255,18 @@ func (r *Router) ListTargets() []EdgeTarget {
 	return out
 }
 
-// RegionForIP determines a region from configured CIDR/IP mappings.
+// RegionForIP determines a region from pre-parsed CIDR/IP mappings.
 func (r *Router) RegionForIP(ipStr string) string {
 	ip := net.ParseIP(strings.TrimSpace(ipStr))
 	if ip == nil {
 		return ""
 	}
-	for cidrOrIP, reg := range r.subnetRegion {
-		if _, netw, err := net.ParseCIDR(cidrOrIP); err == nil {
-			if netw.Contains(ip) {
-				return reg
-			}
-			continue
+	for _, rule := range r.parsedSubnets {
+		if rule.netw != nil && rule.netw.Contains(ip) {
+			return rule.region
 		}
-		if matchIP := net.ParseIP(cidrOrIP); matchIP != nil && matchIP.Equal(ip) {
-			return reg
+		if rule.ip != nil && rule.ip.Equal(ip) {
+			return rule.region
 		}
 	}
 	return ""
