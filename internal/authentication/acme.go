@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -88,16 +89,17 @@ func (a *ACMEManager) hostAllowed(_ context.Context, host string) error {
 }
 
 // GetCertificate resolves ACME certificates for authorized hosts and optionally
-// falls back to a static cert (e.g. for IP-based local health probes).
+// falls back to a static cert only for IP-based or empty-SNI probes.
 func (a *ACMEManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if hello != nil && hello.ServerName == "" && a.fallbackCert != nil {
-		return a.fallbackCert, nil
+	if hello == nil || hello.ServerName == "" || net.ParseIP(hello.ServerName) != nil {
+		if a.fallbackCert != nil {
+			return a.fallbackCert, nil
+		}
+		if hello == nil {
+			return nil, errors.New("acme: nil client hello")
+		}
 	}
-	cert, err := a.mgr.GetCertificate(hello)
-	if err != nil && a.fallbackCert != nil {
-		return a.fallbackCert, nil
-	}
-	return cert, err
+	return a.mgr.GetCertificate(hello)
 }
 
 // TLSConfig builds a TLS 1.3 server config supporting HTTP/2, HTTP/1.1, and ACME ALPN.

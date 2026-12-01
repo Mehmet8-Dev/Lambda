@@ -128,9 +128,12 @@ func (r *Runtime) initEdgeServer() error {
 	)
 	if r.cfg.EnableEdgeTLS {
 		if len(r.cfg.ACMEDomains) > 0 || r.cfg.ACMEEmail != "" {
+			// Never leak the internal cluster mTLS certificate as a public ACME fallback.
 			var fallback *tls.Certificate
-			if kp, err := tls.LoadX509KeyPair(eCert, eKey); err == nil {
-				fallback = &kp
+			if r.cfg.EdgeCertFile != "" && r.cfg.EdgeKeyFile != "" {
+				if kp, err := tls.LoadX509KeyPair(r.cfg.EdgeCertFile, r.cfg.EdgeKeyFile); err == nil {
+					fallback = &kp
+				}
 			}
 			acmeMgr, err = authentication.NewACMEManager(authentication.ACMEConfig{
 				Domains:  r.cfg.ACMEDomains,

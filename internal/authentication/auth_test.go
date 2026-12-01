@@ -61,6 +61,13 @@ func TestACMEManagerHostPolicyAndFallback(t *testing.T) {
 	if err != nil || got != fallback {
 		t.Fatalf("expected fallback cert for empty SNI, got %v err=%v", got, err)
 	}
+	gotIP, err := mgr.GetCertificate(&tls.ClientHelloInfo{ServerName: "127.0.0.1"})
+	if err != nil || gotIP != fallback {
+		t.Fatalf("expected fallback cert for IP SNI probe, got %v err=%v", gotIP, err)
+	}
+	if _, err := mgr.GetCertificate(&tls.ClientHelloInfo{ServerName: "evil.example.com"}); err == nil {
+		t.Fatal("expected unauthorized SNI to be rejected instead of falling back")
+	}
 
 	// HTTP-01 handler redirects regular HTTP requests to HTTPS
 	req := httptest.NewRequest(http.MethodGet, "http://cdn.example.com/hello", nil)
