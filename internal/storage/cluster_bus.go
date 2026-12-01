@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
@@ -16,12 +17,13 @@ import (
 const clusterChannel = "lambda_control_events"
 
 // ClusterBus synchronizes Broker broadcasts across multiple Control Plane Master instances
-// using PostgreSQL cluster_events + LISTEN/NOTIFY.
+// using PostgreSQL cluster_events + LISTEN/NOTIFY with reconnect catch-up.
 type ClusterBus struct {
-	db       *sql.DB
-	dsn      string
-	masterID string
-	broker   *connection.Broker
+	db          *sql.DB
+	dsn         string
+	masterID    string
+	broker      *connection.Broker
+	lastEventID atomic.Int64
 }
 
 func NewClusterBus(db *sql.DB, primaryDSN, masterID string, broker *connection.Broker) *ClusterBus {
@@ -91,6 +93,15 @@ func (b *ClusterBus) listenOnce(ctx context.Context) error {
 	if _, err := conn.Exec(ctx, "LISTEN "+clusterChannel); err != nil {
 		return err
 	}
+	// On initial startup capture current max event ID; on reconnect replay missed events.
+	if b.lastEventID.Load() == 0 {
+		var maxID int64
+		if err := b.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM cluster_events`).Scan(&maxID); err == nil {
+			b.lastEventID.Store(maxID)
+		}
+	} else {
+		b.catchUp(ctx)
+	}
 	for {
 		n, err := conn.WaitForNotification(ctx)
 		if err != nil {
@@ -101,6 +112,31 @@ func (b *ClusterBus) listenOnce(ctx context.Context) error {
 			continue
 		}
 		b.replayEvent(ctx, eventID)
+	}
+}
+
+func (b *ClusterBus) catchUp(ctx context.Context) {
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	rows, err := b.db.QueryContext(
+		qCtx,
+		`SELECT id, origin_master, envelope_json::text FROM cluster_events WHERE id > $1 ORDER BY id ASC`,
+		b.lastEventID.Load(),
+	)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id int64
+		var originMaster, raw string
+		if err := rows.Scan(&id, &originMaster, &raw); err != nil {
+			return
+		}
+		b.advanceLastEventID(id)
+		b.replayRow(id, originMaster, raw)
 	}
 }
 
@@ -116,6 +152,11 @@ func (b *ClusterBus) replayEvent(ctx context.Context, eventID int64) {
 	).Scan(&originMaster, &raw); err != nil {
 		return
 	}
+	b.advanceLastEventID(eventID)
+	b.replayRow(eventID, originMaster, raw)
+}
+
+func (b *ClusterBus) replayRow(eventID int64, originMaster, raw string) {
 	if originMaster == b.masterID {
 		return
 	}
@@ -125,4 +166,16 @@ func (b *ClusterBus) replayEvent(ctx context.Context, eventID int64) {
 		return
 	}
 	b.broker.Publish(env)
+}
+
+func (b *ClusterBus) advanceLastEventID(eventID int64) {
+	for {
+		cur := b.lastEventID.Load()
+		if eventID <= cur {
+			return
+		}
+		if b.lastEventID.CompareAndSwap(cur, eventID) {
+			return
+		}
+	}
 }

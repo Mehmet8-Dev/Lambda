@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -92,11 +91,11 @@ type Store interface {
 }
 
 type PostgresStore struct {
-	primary     *sql.DB
-	replica     *sql.DB
-	primaryDown atomic.Bool
-	leaderMu    sync.Mutex
-	leaderConn  *sql.Conn
+	primary    *sql.DB
+	replica    *sql.DB
+	leaderMu   sync.Mutex
+	leaderConn *sql.Conn
+	leaderID   string
 }
 
 func NewPostgresStore(primaryDSN, replicaDSN string) (*PostgresStore, error) {
@@ -149,11 +148,8 @@ func NewPostgresStoreWithConfig(cfg DBConfig) (*PostgresStore, error) {
 	return &PostgresStore{primary: primary, replica: replica}, nil
 }
 
-// writeDB returns primary, or falls back to replica if primary is marked down (fail-over).
+// writeDB returns the primary writer database handle.
 func (s *PostgresStore) writeDB() *sql.DB {
-	if s.primaryDown.Load() && s.replica != nil {
-		return s.replica
-	}
 	return s.primary
 }
 
@@ -381,7 +377,12 @@ func (s *PostgresStore) AcquireLeadership(ctx context.Context, id string) (bool,
 	s.leaderMu.Lock()
 	defer s.leaderMu.Unlock()
 	if s.leaderConn != nil {
-		return true, nil
+		if err := s.leaderConn.PingContext(ctx); err == nil {
+			return true, nil
+		}
+		_ = s.leaderConn.Close()
+		s.leaderConn = nil
+		s.leaderID = ""
 	}
 	conn, err := s.primary.Conn(ctx)
 	if err != nil {
@@ -401,6 +402,7 @@ func (s *PostgresStore) AcquireLeadership(ctx context.Context, id string) (bool,
 		return false, err
 	}
 	s.leaderConn = conn
+	s.leaderID = id
 	return true, nil
 }
 
@@ -410,9 +412,14 @@ func (s *PostgresStore) ReleaseLeadership(ctx context.Context, id string) error 
 	if s.leaderConn == nil {
 		return nil
 	}
-	_, err := s.leaderConn.ExecContext(ctx, `UPDATE masters SET is_leader = FALSE WHERE id = $1`, id)
+	targetID := id
+	if targetID == "" {
+		targetID = s.leaderID
+	}
+	_, err := s.leaderConn.ExecContext(ctx, `UPDATE masters SET is_leader = FALSE WHERE id = $1`, targetID)
 	closeErr := s.leaderConn.Close()
 	s.leaderConn = nil
+	s.leaderID = ""
 	if err != nil {
 		return err
 	}
