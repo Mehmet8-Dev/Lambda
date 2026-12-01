@@ -138,6 +138,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/masters", s.requireScope("read", http.HandlerFunc(s.handleListMasters)))
 	mux.Handle("POST /api/v1/enrollment-tokens", s.requireScope("enroll:write", http.HandlerFunc(s.handleCreateEnrollmentToken)))
 	mux.HandleFunc("POST /api/v1/enroll", s.handleEnrollEdge)
+	mux.HandleFunc("POST /api/v1/certs/renew", s.handleRenewCert)
 	mux.Handle("POST /api/v1/edges/{id}/drain", s.requireScope("edges:drain", http.HandlerFunc(s.handleDrainEdge(true))))
 	mux.Handle("POST /api/v1/edges/{id}/undrain", s.requireScope("edges:drain", http.HandlerFunc(s.handleDrainEdge(false))))
 	mux.Handle("GET /api/v1/tokens", s.requireScope("tokens:read", http.HandlerFunc(s.handleListAPITokens)))

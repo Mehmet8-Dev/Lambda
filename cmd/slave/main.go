@@ -27,6 +27,9 @@ func main() {
 	joinURL := flag.String("join", "", "Master Control HTTP(S) URL for zero-touch CSR enrollment")
 	joinToken := flag.String("join-token", "", "one-time or limited-use join token for /api/v1/enroll")
 	joinInsecure := flag.Bool("join-insecure", false, "skip TLS verification on initial /api/v1/enroll before CA is persisted")
+	renewControlURL := flag.String("renew-control-url", "", "Master Control HTTP(S) URL for background mTLS cert auto-rekey (defaults to -join)")
+	certRenewBefore := flag.Duration("cert-renew-before", 30*24*time.Hour, "renew Edge mTLS certificate when remaining lifetime is <= this duration")
+	certRenewInterval := flag.Duration("cert-renew-interval", time.Hour, "interval to check Edge mTLS certificate expiry")
 	slaveID := flag.String("id", "slave-01", "slave ID (or 'auto' for hostname-based ID)")
 	cert := flag.String("cert", "certs/slave.crt", "slave cert")
 	key := flag.String("key", "certs/slave.key", "slave key")
@@ -136,6 +139,11 @@ func main() {
 		resolvedMasters = []string{*target}
 	}
 
+	effectiveRenewURL := strings.TrimSpace(*renewControlURL)
+	if effectiveRenewURL == "" {
+		effectiveRenewURL = strings.TrimSpace(*joinURL)
+	}
+
 	rt, err := edge.NewRuntime(edge.Config{
 		MasterAddr:          resolvedMasters[0],
 		MasterAddrs:         resolvedMasters,
@@ -170,6 +178,10 @@ func main() {
 		MaxFetchBytes:       (*maxObjectMB) << 20,
 		BlockPrivateOrigins: *blockPrivateOrigins,
 		RegionAwareP2P:      *regionAwareP2P,
+		RenewControlURL:     effectiveRenewURL,
+		RenewBefore:         *certRenewBefore,
+		RenewInterval:       *certRenewInterval,
+		RenewInsecure:       *joinInsecure,
 		Security: proxy.SecurityConfig{
 			RateLimitRPS:      *rateLimitRPS,
 			RateLimitBurst:    *rateLimitBurst,

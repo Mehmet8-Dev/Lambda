@@ -6,9 +6,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -307,4 +310,137 @@ func DiscoverMastersLAN(ctx context.Context, targetUDP string, timeout time.Dura
 		}
 	}
 	return out, nil
+}
+
+// RenewConfig configures automatic in-place mTLS certificate rotation via POST /api/v1/certs/renew.
+type RenewConfig struct {
+	ControlURL         string
+	EdgeID             string
+	CertFile           string
+	KeyFile            string
+	CAFile             string
+	InsecureSkipVerify bool
+	HTTPClient         *http.Client
+}
+
+// RenewCertificate generates a fresh ECDSA keypair + CSR, signs a proof-of-possession
+// with the current leaf private key, exchanges it with Master, and atomically updates CertFile/KeyFile.
+func RenewCertificate(ctx context.Context, cfg RenewConfig) (time.Time, error) {
+	if strings.TrimSpace(cfg.ControlURL) == "" || strings.TrimSpace(cfg.EdgeID) == "" {
+		return time.Time{}, errors.New("control URL and edge ID are required for renewal")
+	}
+	curCertPEM, err := os.ReadFile(cfg.CertFile)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read current cert: %w", err)
+	}
+	curKeyPEM, err := os.ReadFile(cfg.KeyFile)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read current key: %w", err)
+	}
+	kBlock, _ := pem.Decode(curKeyPEM)
+	if kBlock == nil {
+		return time.Time{}, errors.New("invalid current key PEM")
+	}
+	curPriv, err := x509.ParseECPrivateKey(kBlock.Bytes)
+	if err != nil {
+		if pkcs8, pErr := x509.ParsePKCS8PrivateKey(kBlock.Bytes); pErr == nil {
+			if ec, ok := pkcs8.(*ecdsa.PrivateKey); ok {
+				curPriv = ec
+			}
+		}
+		if curPriv == nil {
+			return time.Time{}, fmt.Errorf("parse current EC key: %w", err)
+		}
+	}
+
+	newPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return time.Time{}, err
+	}
+	newKeyDER, err := x509.MarshalECPrivateKey(newPriv)
+	if err != nil {
+		return time.Time{}, err
+	}
+	newKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: newKeyDER})
+
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: cfg.EdgeID},
+	}, newPriv)
+	if err != nil {
+		return time.Time{}, err
+	}
+	csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+
+	ts := time.Now().Unix()
+	csrHash := sha256.Sum256([]byte(csrPEM))
+	msg := fmt.Sprintf("lambda-renew:%s:%d:%s", cfg.EdgeID, ts, hex.EncodeToString(csrHash[:]))
+	digest := sha256.Sum256([]byte(msg))
+	sigDER, err := ecdsa.SignASN1(rand.Reader, curPriv, digest[:])
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	client := cfg.HTTPClient
+	if client == nil {
+		tlsCfg := &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: cfg.InsecureSkipVerify,
+		}
+		if cfg.CAFile != "" {
+			if caPEM, err := os.ReadFile(cfg.CAFile); err == nil {
+				pool := x509.NewCertPool()
+				if pool.AppendCertsFromPEM(caPEM) {
+					tlsCfg.RootCAs = pool
+				}
+			}
+		}
+		client = &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		}
+	}
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"edge_id":          cfg.EdgeID,
+		"current_cert_pem": string(curCertPEM),
+		"csr_pem":          csrPEM,
+		"timestamp":        ts,
+		"signature":        base64.StdEncoding.EncodeToString(sigDER),
+	})
+	endpoint := strings.TrimRight(strings.TrimSpace(cfg.ControlURL), "/") + "/api/v1/certs/renew"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	if err != nil {
+		return time.Time{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("renew request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return time.Time{}, fmt.Errorf("renew rejected (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+	var out struct {
+		CertPEM   string `json:"cert_pem"`
+		CAPEM     string `json:"ca_pem"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(rawResp, &out); err != nil || out.CertPEM == "" {
+		return time.Time{}, errors.New("invalid renew response")
+	}
+
+	if err := writeFileAtomic(cfg.KeyFile, newKeyPEM, 0o600); err != nil {
+		return time.Time{}, err
+	}
+	if err := writeFileAtomic(cfg.CertFile, []byte(out.CertPEM), 0o644); err != nil {
+		return time.Time{}, err
+	}
+	if out.CAPEM != "" && cfg.CAFile != "" {
+		_ = writeFileAtomic(cfg.CAFile, []byte(out.CAPEM), 0o644)
+	}
+	exp, _ := time.Parse(time.RFC3339, out.ExpiresAt)
+	return exp, nil
 }

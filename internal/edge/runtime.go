@@ -16,6 +16,7 @@ import (
 	v1 "github.com/Mehmet8-Dev/Lambda/api/control/v1"
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
 	"github.com/Mehmet8-Dev/Lambda/internal/cache"
+	"github.com/Mehmet8-Dev/Lambda/internal/discovery"
 	codec "github.com/Mehmet8-Dev/Lambda/internal/protocol"
 	"github.com/Mehmet8-Dev/Lambda/internal/proxy"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
@@ -63,12 +64,17 @@ type Config struct {
 	MaxFetchBytes        int64
 	BlockPrivateOrigins  bool
 	RegionAwareP2P       bool
+	RenewControlURL      string
+	RenewBefore          time.Duration
+	RenewInterval        time.Duration
+	RenewInsecure        bool
 	Security             proxy.SecurityConfig
 }
 
 // Runtime manages the node lifecycle: Data Plane HTTP/H2/H3/P2P servers and Control Plane gRPC stream.
 type Runtime struct {
 	cfg          Config
+	nodeCert     *authentication.ReloadableCert
 	controlTLS   *tls.Config
 	payloadCodec *codec.PayloadCodec
 	cacheStore   *cache.Store
@@ -104,7 +110,11 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 	cfg.MasterAddr = seeds[0]
 	cfg.MasterAddrs = seeds
 
-	controlTLS, err := authentication.LoadSlaveTLSConfig(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName)
+	nodeCert, err := authentication.NewReloadableCert(cfg.CertFile, cfg.KeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load node cert: %w", err)
+	}
+	controlTLS, err := authentication.LoadReloadableSlaveTLSConfig(nodeCert, cfg.CAFile, cfg.ServerName)
 	if err != nil {
 		return nil, fmt.Errorf("control tls config: %w", err)
 	}
@@ -115,6 +125,7 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 
 	rt := &Runtime{
 		cfg:          cfg,
+		nodeCert:     nodeCert,
 		controlTLS:   controlTLS,
 		payloadCodec: payloadCodec,
 		backoff:      authentication.NewBackoff(300*time.Millisecond, 30*time.Second),
@@ -182,6 +193,12 @@ func (r *Runtime) initEdgeServer() error {
 				return fmt.Errorf("acme init: %w", err)
 			}
 			edgeServerTLS = acmeMgr.TLSConfig()
+		} else if r.cfg.EdgeCertFile == "" && r.cfg.EdgeKeyFile == "" {
+			edgeServerTLS, err = authentication.LoadReloadableEdgeServerTLSConfig(r.nodeCert, r.cfg.CAFile, false)
+			if err != nil {
+				_ = cs.Close()
+				return fmt.Errorf("edge tls config: %w", err)
+			}
 		} else {
 			edgeServerTLS, err = authentication.LoadEdgeServerTLSConfig(eCert, eKey, r.cfg.CAFile, false)
 			if err != nil {
@@ -192,12 +209,12 @@ func (r *Runtime) initEdgeServer() error {
 	}
 
 	if r.cfg.EdgeP2PAddr != "" {
-		p2pServerTLS, err = authentication.LoadEdgeServerTLSConfig(r.cfg.CertFile, r.cfg.KeyFile, r.cfg.CAFile, true)
+		p2pServerTLS, err = authentication.LoadReloadableEdgeServerTLSConfig(r.nodeCert, r.cfg.CAFile, true)
 		if err != nil {
 			_ = cs.Close()
 			return fmt.Errorf("p2p server tls config: %w", err)
 		}
-		p2pClientTLS, err = authentication.LoadEdgePeerClientTLSConfig(r.cfg.CertFile, r.cfg.KeyFile, r.cfg.CAFile)
+		p2pClientTLS, err = authentication.LoadReloadableEdgePeerClientTLSConfig(r.nodeCert, r.cfg.CAFile)
 		if err != nil {
 			_ = cs.Close()
 			return fmt.Errorf("p2p client tls config: %w", err)
@@ -245,6 +262,10 @@ func (r *Runtime) Run(ctx context.Context) error {
 		defer r.cacheStore.Close()
 	}
 
+	if r.cfg.RenewControlURL != "" {
+		go r.runCertRenewer(ctx)
+	}
+
 	fastAttempts := 0
 	for ctx.Err() == nil {
 		sessionStart := time.Now()
@@ -267,6 +288,59 @@ func (r *Runtime) Run(ctx context.Context) error {
 			break
 		}
 	}
+	return nil
+}
+
+func (r *Runtime) runCertRenewer(ctx context.Context) {
+	interval := r.cfg.RenewInterval
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	renewBefore := r.cfg.RenewBefore
+	if renewBefore <= 0 {
+		renewBefore = 30 * 24 * time.Hour
+	}
+	_ = r.checkAndRenewCert(ctx, renewBefore)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := r.checkAndRenewCert(ctx, renewBefore); err != nil {
+				log.Printf("[slave %s] certificate auto-rekey check failed: %v", r.cfg.SlaveID, err)
+			}
+		}
+	}
+}
+
+func (r *Runtime) checkAndRenewCert(ctx context.Context, renewBefore time.Duration) error {
+	if r.cfg.RenewControlURL == "" {
+		return nil
+	}
+	need, _, err := authentication.NeedsRenewal(r.cfg.CertFile, renewBefore)
+	if err != nil || !need {
+		return err
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	exp, err := discovery.RenewCertificate(rCtx, discovery.RenewConfig{
+		ControlURL:         r.cfg.RenewControlURL,
+		EdgeID:             r.cfg.SlaveID,
+		CertFile:           r.cfg.CertFile,
+		KeyFile:            r.cfg.KeyFile,
+		CAFile:             r.cfg.CAFile,
+		InsecureSkipVerify: r.cfg.RenewInsecure,
+	})
+	if err != nil {
+		return err
+	}
+	if err := r.nodeCert.ReloadFromFiles(r.cfg.CertFile, r.cfg.KeyFile); err != nil {
+		return err
+	}
+	log.Printf("[slave %s] rotated mTLS leaf certificate in-place (new expiry=%s)", r.cfg.SlaveID, exp.Format(time.RFC3339))
 	return nil
 }
 

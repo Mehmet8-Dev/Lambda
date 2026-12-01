@@ -6,12 +6,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -764,5 +768,80 @@ func TestRBACScopedTokensAndAuditActor(t *testing.T) {
 	}
 	if rec := callAs(purgeResp.Token, http.MethodPost, "/api/v1/purge", `{"host":"cdn.example.local","mode":"prefix","path":"/a"}`); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after token revocation, got %d", rec.Code)
+	}
+}
+
+func TestRenewCertProofOfPossession(t *testing.T) {
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "lambda-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+
+	curKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	curDER, _ := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "edge-rekey-1"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	}, caCert, &curKey.PublicKey, caKey)
+	curPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: curDER}))
+
+	newKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csrDER, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "edge-rekey-1"},
+	}, newKey)
+	csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+
+	ts := time.Now().Unix()
+	csrHash := sha256.Sum256([]byte(csrPEM))
+	msg := fmt.Sprintf("lambda-renew:%s:%d:%s", "edge-rekey-1", ts, hex.EncodeToString(csrHash[:]))
+	digest := sha256.Sum256([]byte(msg))
+	sig, _ := ecdsa.SignASN1(rand.Reader, curKey, digest[:])
+
+	mux := http.NewServeMux()
+	NewServer(&mockStore{}, authorization.NewPolicy()).
+		WithBearerToken("t").
+		WithEnrollmentCA(caCert, caKey, caPEM).
+		RegisterRoutes(mux)
+
+	body, _ := json.Marshal(map[string]any{
+		"edge_id":          "edge-rekey-1",
+		"current_cert_pem": curPEM,
+		"csr_pem":          csrPEM,
+		"timestamp":        ts,
+		"signature":        base64.StdEncoding.EncodeToString(sig),
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/certs/renew", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 cert renew, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		CertPEM string `json:"cert_pem"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&resp)
+	blk, _ := pem.Decode([]byte(resp.CertPEM))
+	renewed, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil || renewed.Subject.CommonName != "edge-rekey-1" || renewed.SerialNumber.Cmp(big.NewInt(2)) == 0 {
+		t.Fatalf("expected freshly signed certificate with new serial, err=%v cert=%+v", err, renewed)
+	}
+
+	// Wrong signature must be rejected with 401.
+	badBody, _ := json.Marshal(map[string]any{
+		"edge_id":          "edge-rekey-1",
+		"current_cert_pem": curPEM,
+		"csr_pem":          csrPEM,
+		"timestamp":        ts,
+		"signature":        base64.StdEncoding.EncodeToString([]byte("invalid-sig")),
+	})
+	badRec := httptest.NewRecorder()
+	mux.ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, "/api/v1/certs/renew", bytes.NewReader(badBody)))
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad PoP signature, got %d", badRec.Code)
 	}
 }
