@@ -1,7 +1,14 @@
-.PHONY: test vet vuln proto certs build run-master run-slave bench cdn-lab
+.PHONY: test test-db vet vuln proto certs build run-master run-slave bench bench-all cdn-lab
 
 test:
 	go test -race -count=1 ./...
+
+test-db:
+	@cid=$$(docker run -d -e POSTGRES_USER=lambda -e POSTGRES_PASSWORD=lambda -e POSTGRES_DB=lambda -p 127.0.0.1::5432 postgres:16-alpine); \
+	port=$$(docker port $$cid 5432/tcp | head -n1 | awk -F: '{print $$NF}'); \
+	for i in $$(seq 1 30); do docker exec $$cid pg_isready -U lambda -d lambda >/dev/null 2>&1 && break; sleep 0.3; done; \
+	LAMBDA_TEST_PG_DSN="postgres://lambda:lambda@127.0.0.1:$$port/lambda?sslmode=disable" go test -v -race -count=1 ./internal/storage; \
+	rc=$$?; docker rm -f $$cid >/dev/null 2>&1 || true; exit $$rc
 
 vet:
 	go vet ./...
@@ -31,6 +38,9 @@ run-slave:
 
 bench:
 	go run ./cmd/benchmark -conns 100 -msgs 10
+
+bench-all:
+	go test -bench=. -benchmem ./tests/benchmark
 
 cdn-lab:
 	./scripts/run_cdn_lab.sh

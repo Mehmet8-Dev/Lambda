@@ -11,12 +11,30 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lambda
+          POSTGRES_PASSWORD: lambda
+          POSTGRES_DB: lambda
+        ports:
+          - 5099:5432
+        options: >-
+          --health-cmd "pg_isready -U lambda -d lambda"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
       - run: go vet ./...
+      - run: go build ./...
       - run: go test -race -count=1 ./...
+        env:
+          LAMBDA_TEST_PG_DSN: postgres://lambda:lambda@127.0.0.1:5099/lambda?sslmode=disable
+      - run: go test -bench=. -benchmem -benchtime=50ms ./tests/benchmark
       - run: go install golang.org/x/vuln/cmd/govulncheck@latest
       - run: govulncheck ./...
