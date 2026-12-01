@@ -1,5 +1,7 @@
 # Lambda — Distributed Self-Hosted CDN & mTLS Control Plane
 
+> **Deliver anything at the edge with AI agents — from zero-touch node enrollment to HTTP/3 QUIC, mTLS P2P origin shielding, and multi-master HA.**
+
 ## Why Lambda?
 
 Organizations running self-hosted edge infrastructure typically face a tradeoff between vendor-locked SaaS CDNs and fragmented single-node reverse proxies:
