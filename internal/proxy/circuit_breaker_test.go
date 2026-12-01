@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,6 +152,14 @@ func TestEdgeServerCircuitBreakerFailFastAndRecovery(t *testing.T) {
 		t.Fatalf("open circuit must not hit origin, got %d calls", got)
 	}
 
+	metricsRec := httptest.NewRecorder()
+	srv.handleEdgeMetrics(metricsRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/metrics", nil))
+	body := metricsRec.Body.String()
+	if !strings.Contains(body, `lambda_edge_origin_circuit_open{edge="edge-cb",region="eu-west"} 1`) ||
+		!strings.Contains(body, `lambda_edge_origin_circuit_trips_total{edge="edge-cb",region="eu-west"} 1`) {
+		t.Fatalf("expected open=1 and trips=1 in metrics, got:\n%s", body)
+	}
+
 	// Origin recovers and cooldown elapses -> half-open probe succeeds and closes circuit.
 	failOrigin.Store(false)
 	clock.Store(now.Add(11 * time.Second).UnixNano())
@@ -164,6 +173,12 @@ func TestEdgeServerCircuitBreakerFailFastAndRecovery(t *testing.T) {
 	}
 	if got := originCalls.Load(); got != 3 {
 		t.Fatalf("expected 3 total origin calls after recovery probe, got %d", got)
+	}
+
+	metricsAfter := httptest.NewRecorder()
+	srv.handleEdgeMetrics(metricsAfter, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/metrics", nil))
+	if !strings.Contains(metricsAfter.Body.String(), `lambda_edge_origin_circuit_open{edge="edge-cb",region="eu-west"} 0`) {
+		t.Fatalf("expected open=0 after recovery, got:\n%s", metricsAfter.Body.String())
 	}
 }
 

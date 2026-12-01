@@ -873,6 +873,8 @@ func (e *EdgeServer) handleEdgeMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# TYPE lambda_edge_cache_evictions_total counter\nlambda_edge_cache_evictions_total{%s} %d\n", lbl, st.Evictions)
 	fmt.Fprintf(w, "# TYPE lambda_edge_cache_objects gauge\nlambda_edge_cache_objects{%s,tier=\"memory\"} %d\nlambda_edge_cache_objects{%s,tier=\"disk\"} %d\n", lbl, st.MemoryObjects, lbl, st.DiskObjects)
 	fmt.Fprintf(w, "# TYPE lambda_edge_cache_bytes gauge\nlambda_edge_cache_bytes{%s,tier=\"memory\"} %d\nlambda_edge_cache_bytes{%s,tier=\"disk\"} %d\n", lbl, st.MemoryBytes, lbl, st.DiskBytes)
+	fmt.Fprintf(w, "# TYPE lambda_edge_origin_circuit_open gauge\nlambda_edge_origin_circuit_open{%s} %d\n", lbl, e.breakers.OpenOriginsCount())
+	fmt.Fprintf(w, "# TYPE lambda_edge_origin_circuit_trips_total counter\nlambda_edge_origin_circuit_trips_total{%s} %d\n", lbl, e.breakers.Trips())
 	fmt.Fprintln(w, "# TYPE lambda_edge_request_duration_seconds histogram")
 	bounds := []string{"0.005", "0.01", "0.05", "0.1", "0.5", "1", "+Inf"}
 	for i, le := range bounds {
