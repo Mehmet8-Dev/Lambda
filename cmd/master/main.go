@@ -21,6 +21,7 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
 	"github.com/Mehmet8-Dev/Lambda/internal/controlhttp"
+	"github.com/Mehmet8-Dev/Lambda/internal/discovery"
 	"github.com/Mehmet8-Dev/Lambda/internal/metrics"
 	codec "github.com/Mehmet8-Dev/Lambda/internal/protocol"
 	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
@@ -39,6 +40,10 @@ func main() {
 	cert := flag.String("cert", "certs/master.crt", "master cert")
 	key := flag.String("key", "certs/master.key", "master key")
 	ca := flag.String("ca", "certs/ca.crt", "CA cert")
+	caKey := flag.String("ca-key", "", "optional CA private key for zero-touch Edge CSR enrollment (/api/v1/enroll)")
+	advertiseGRPC := flag.String("advertise-grpc", "", "optional advertised gRPC address for Edge failover/discovery (defaults to -addr)")
+	lanDiscover := flag.Bool("lan-discover", false, "announce Master over UDP multicast/LAN discovery")
+	lanAddr := flag.String("lan-addr", discovery.DefaultLANAddr, "UDP multicast/broadcast address for LAN discovery")
 	dbPrimary := flag.String("db-primary", storage.DefaultPostgresDSN, "primary PostgreSQL DSN (port 5099)")
 	dbReplica := flag.String("db-replica", "", "read-only replica PostgreSQL DSN")
 	hbTTL := flag.Duration("hb-ttl", 30*time.Second, "heartbeat TTL before marking slave offline")
@@ -68,7 +73,11 @@ func main() {
 		log.Fatalf("storage migrate: %v", err)
 	}
 	*masterID = resolveMasterID(*masterID)
-	if err := store.UpsertMaster(ctx, *masterID, *addr, "online"); err != nil {
+	advAddr := strings.TrimSpace(*advertiseGRPC)
+	if advAddr == "" {
+		advAddr = *addr
+	}
+	if err := store.UpsertMaster(ctx, *masterID, advAddr, "online"); err != nil {
 		log.Fatalf("master registration: %v", err)
 	}
 	isLeader, err := store.AcquireLeadership(ctx, *masterID)
@@ -103,7 +112,40 @@ func main() {
 	policy := authorization.NewPolicy(
 		"ping", "health_check", "sys_info",
 		protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionConfigSync, protocol.ActionSecuritySync,
+		protocol.ActionMasterSync, protocol.ActionDrainEdge,
 	)
+
+	publishMasters := func(targetTopic string) {
+		masters, err := store.ListMasters(ctx)
+		if err != nil {
+			log.Printf("[master] list masters: %v", err)
+			return
+		}
+		var out []protocol.MasterNodeInfo
+		for _, m := range masters {
+			if m.Status == "online" {
+				out = append(out, protocol.MasterNodeInfo{
+					ID:       m.ID,
+					Addr:     m.Addr,
+					Status:   m.Status,
+					IsLeader: m.IsLeader,
+					LastSeen: m.LastSeen,
+				})
+			}
+		}
+		raw, err := json.Marshal(protocol.MasterListPayload{Masters: out})
+		if err != nil {
+			return
+		}
+		env := protocol.NewEnvelope(protocol.TypeTask, "master", targetTopic, raw)
+		env.Headers = map[string]string{"action": protocol.ActionMasterSync}
+		if targetTopic == "all" {
+			clusterBus.BroadcastEnvelope(ctx, *env)
+		} else {
+			broker.Publish(*env)
+		}
+	}
+	publishMasters("all")
 
 	publishPeers := func() {
 		peers, err := store.ListPeers(ctx)
@@ -145,7 +187,24 @@ func main() {
 		WithBearerToken(controlToken).
 		WithBroadcaster(clusterBus).
 		WithBlockPrivateOrigins(*blockPrivateOrigins)
+	if *caKey != "" {
+		if err := control.WithEnrollmentCAFiles(*ca, *caKey); err != nil {
+			log.Fatalf("enrollment CA init: %v", err)
+		}
+	}
 	control.RegisterRoutes(mux)
+
+	if *lanDiscover {
+		if _, err := discovery.StartLANAnnouncer(ctx, *lanAddr, discovery.LANAnnounce{
+			MasterID: *masterID,
+			GRPCAddr: advAddr,
+			HTTPAddr: *metricsAddr,
+		}); err != nil {
+			log.Printf("[master] LAN discovery disabled (error): %v", err)
+		} else {
+			log.Printf("[master] LAN discovery beacon active on %s", *lanAddr)
+		}
+	}
 
 	var (
 		leaderMu     sync.Mutex
@@ -281,6 +340,7 @@ func main() {
 				_ = store.LogAudit(ctx, slaveID, "register", "ok", peerAddr)
 
 				publishPeers()
+				publishMasters("slave." + slaveID)
 				if origins, err := store.ListOrigins(ctx); err == nil && len(origins) > 0 {
 					if raw, err := json.Marshal(origins); err == nil {
 						syncEnv := protocol.NewEnvelope(protocol.TypeTask, "master", "slave."+slaveID, raw)

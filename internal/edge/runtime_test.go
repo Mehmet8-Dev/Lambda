@@ -249,3 +249,90 @@ func TestRuntimeLifecycleAndEncryptedStreamActions(t *testing.T) {
 		t.Fatal("timed out waiting for runtime shutdown")
 	}
 }
+
+func TestRuntimeMultiMasterFailover(t *testing.T) {
+	caFile, mCert, mKey, eCert, eKey := writeTestCertFiles(t, t.TempDir())
+	masterTLS, err := authentication.LoadMasterTLSConfig(mCert, mKey, caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startMockMaster := func() (net.Listener, *grpc.Server, chan string, *connection.Broker) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		broker := connection.NewBroker()
+		regCh := make(chan string, 4)
+		shutCtx, shutCancel := context.WithCancel(context.Background())
+		t.Cleanup(shutCancel)
+		srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(masterTLS)))
+		transport.RegisterControlService(srv, &transport.MasterStreamHandler{
+			Broker:      broker,
+			ShutdownCtx: shutCtx,
+			OnRecv: func(slaveID, _ string, env protocol.Envelope) {
+				if env.Type == protocol.TypeRegister {
+					regCh <- slaveID
+				}
+			},
+		})
+		go func() { _ = srv.Serve(lis) }()
+		return lis, srv, regCh, broker
+	}
+
+	lis1, srv1, reg1, _ := startMockMaster()
+	lis2, srv2, reg2, _ := startMockMaster()
+	defer func() {
+		srv2.Stop()
+		_ = lis2.Close()
+	}()
+
+	rt, err := NewRuntime(Config{
+		MasterAddrs: []string{lis1.Addr().String(), lis2.Addr().String()},
+		SlaveID:     "edge-rt-01",
+		Region:      "tr",
+		CertFile:    eCert,
+		KeyFile:     eKey,
+		CAFile:      caFile,
+		ServerName:  "lambda-master",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = rt.Run(ctx) }()
+
+	// Edge registers on Master-1 first.
+	select {
+	case id := <-reg1:
+		if id != "edge-rt-01" {
+			t.Fatalf("unexpected slave id on master1: %s", id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for registration on master 1")
+	}
+
+	// Kill Master-1 -> Edge automatically fails over to Master-2.
+	srv1.Stop()
+	_ = lis1.Close()
+
+	select {
+	case id := <-reg2:
+		if id != "edge-rt-01" {
+			t.Fatalf("unexpected slave id on master2: %s", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for automatic failover registration on master 2")
+	}
+
+	// UpdateMasters dynamically replaces list.
+	rt.UpdateMasters([]protocol.MasterNodeInfo{
+		{ID: "m2", Addr: lis2.Addr().String(), Status: "online"},
+		{ID: "m3", Addr: "127.0.0.1:29999", Status: "online"},
+	})
+	if got := rt.MasterAddrs(); len(got) != 2 || got[1] != "127.0.0.1:29999" {
+		t.Fatalf("unexpected updated master addrs: %v", got)
+	}
+}

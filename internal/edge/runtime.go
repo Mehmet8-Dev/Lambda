@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -27,6 +28,7 @@ import (
 // Config defines all Control Plane and optional Edge Data Plane settings for a Slave/Edge node.
 type Config struct {
 	MasterAddr    string
+	MasterAddrs   []string
 	SlaveID       string
 	Region        string
 	CertFile      string
@@ -71,9 +73,36 @@ type Runtime struct {
 	cacheStore   *cache.Store
 	edgeSrv      *proxy.EdgeServer
 	backoff      *authentication.Backoff
+
+	mastersMu   sync.RWMutex
+	masterAddrs []string
+	masterIdx   int
+}
+
+func dedupAddrs(addrs []string) []string {
+	seen := make(map[string]struct{}, len(addrs))
+	var out []string
+	for _, a := range addrs {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func NewRuntime(cfg Config) (*Runtime, error) {
+	seeds := dedupAddrs(append([]string{cfg.MasterAddr}, cfg.MasterAddrs...))
+	if len(seeds) == 0 {
+		return nil, errors.New("at least one master address is required")
+	}
+	cfg.MasterAddr = seeds[0]
+	cfg.MasterAddrs = seeds
+
 	controlTLS, err := authentication.LoadSlaveTLSConfig(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName)
 	if err != nil {
 		return nil, fmt.Errorf("control tls config: %w", err)
@@ -87,7 +116,8 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 		cfg:          cfg,
 		controlTLS:   controlTLS,
 		payloadCodec: payloadCodec,
-		backoff:      authentication.NewBackoff(500*time.Millisecond, 30*time.Second),
+		backoff:      authentication.NewBackoff(300*time.Millisecond, 30*time.Second),
+		masterAddrs:  seeds,
 	}
 
 	if cfg.EdgeHTTPAddr != "" {
@@ -227,9 +257,45 @@ func (r *Runtime) Run(ctx context.Context) error {
 	return nil
 }
 
+func (r *Runtime) nextMasterAddr() string {
+	r.mastersMu.Lock()
+	defer r.mastersMu.Unlock()
+	if len(r.masterAddrs) == 0 {
+		return r.cfg.MasterAddr
+	}
+	addr := r.masterAddrs[r.masterIdx%len(r.masterAddrs)]
+	r.masterIdx++
+	return addr
+}
+
+// UpdateMasters updates the live Master failover address list from master_sync envelopes.
+func (r *Runtime) UpdateMasters(masters []protocol.MasterNodeInfo) {
+	var addrs []string
+	for _, m := range masters {
+		if (m.Status == "" || m.Status == "online") && strings.TrimSpace(m.Addr) != "" {
+			addrs = append(addrs, m.Addr)
+		}
+	}
+	addrs = dedupAddrs(addrs)
+	if len(addrs) == 0 {
+		return
+	}
+	r.mastersMu.Lock()
+	r.masterAddrs = addrs
+	r.mastersMu.Unlock()
+}
+
+// MasterAddrs returns the current list of Master addresses configured for failover.
+func (r *Runtime) MasterAddrs() []string {
+	r.mastersMu.RLock()
+	defer r.mastersMu.RUnlock()
+	return append([]string(nil), r.masterAddrs...)
+}
+
 func (r *Runtime) runSession(ctx context.Context) error {
+	targetMaster := r.nextMasterAddr()
 	conn, err := grpc.NewClient(
-		r.cfg.MasterAddr,
+		targetMaster,
 		grpc.WithTransportCredentials(credentials.NewTLS(r.controlTLS)),
 		grpc.WithContextDialer(transport.NewDialContext(r.cfg.DNSConfig)),
 	)
@@ -356,7 +422,18 @@ func (r *Runtime) runSession(ctx context.Context) error {
 			case <-sessCtx.Done():
 				return sessCtx.Err()
 			}
-			resultPayload := HandleAction(action, env.Payload, r.edgeSrv)
+			var resultPayload []byte
+			if action == protocol.ActionMasterSync {
+				var ml protocol.MasterListPayload
+				if err := json.Unmarshal(env.Payload, &ml); err == nil {
+					r.UpdateMasters(ml.Masters)
+					resultPayload, _ = json.Marshal(map[string]any{"masters": len(r.MasterAddrs())})
+				} else {
+					resultPayload = []byte(`{"masters":0}`)
+				}
+			} else {
+				resultPayload = HandleAction(action, env.Payload, r.edgeSrv)
+			}
 			res := protocol.NewEnvelope(protocol.TypeResult, r.cfg.SlaveID, env.Topic, resultPayload)
 			res.CorrID = env.ID
 			select {

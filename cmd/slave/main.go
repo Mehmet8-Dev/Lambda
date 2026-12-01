@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Mehmet8-Dev/Lambda/internal/discovery"
 	"github.com/Mehmet8-Dev/Lambda/internal/edge"
 	"github.com/Mehmet8-Dev/Lambda/internal/proxy"
 	"github.com/Mehmet8-Dev/Lambda/internal/telemetry"
@@ -19,7 +20,14 @@ import (
 
 func main() {
 	target := flag.String("master", "127.0.0.1:8443", "master address")
-	slaveID := flag.String("id", "slave-01", "slave ID")
+	mastersCSV := flag.String("masters", "", "comma-separated Master gRPC addresses for multi-master failover")
+	discoverySRV := flag.String("discovery-srv", "", "optional DNS SRV record (e.g. _lambda-master._tcp.example.internal) to discover Masters")
+	lanDiscover := flag.Bool("lan-discover", false, "discover Masters over UDP multicast/LAN before connecting")
+	lanAddr := flag.String("lan-addr", discovery.DefaultLANAddr, "UDP multicast/broadcast address for LAN discovery")
+	joinURL := flag.String("join", "", "Master Control HTTP(S) URL for zero-touch CSR enrollment")
+	joinToken := flag.String("join-token", "", "one-time or limited-use join token for /api/v1/enroll")
+	joinInsecure := flag.Bool("join-insecure", false, "skip TLS verification on initial /api/v1/enroll before CA is persisted")
+	slaveID := flag.String("id", "slave-01", "slave ID (or 'auto' for hostname-based ID)")
 	cert := flag.String("cert", "certs/slave.crt", "slave cert")
 	key := flag.String("key", "certs/slave.key", "slave key")
 	ca := flag.String("ca", "certs/ca.crt", "CA cert")
@@ -73,8 +81,63 @@ func main() {
 		log.Fatalf("dns static map: %v", err)
 	}
 
+	*slaveID = resolveSlaveID(*slaveID)
+	var discoveredMasters []string
+	if *joinURL != "" && *joinToken != "" {
+		eCtx, eCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		res, enrollErr := discovery.Enroll(eCtx, discovery.EnrollConfig{
+			ControlURL:         *joinURL,
+			JoinToken:          *joinToken,
+			EdgeID:             *slaveID,
+			Region:             *region,
+			CertOut:            *cert,
+			KeyOut:             *key,
+			CAOut:              *ca,
+			CAFile:             *ca,
+			InsecureSkipVerify: *joinInsecure,
+		})
+		eCancel()
+		if enrollErr != nil {
+			log.Fatalf("zero-touch enroll: %v", enrollErr)
+		}
+		if *region == "default" && res.Region != "" {
+			*region = res.Region
+		}
+		for _, m := range res.Masters {
+			if m.Addr != "" {
+				discoveredMasters = append(discoveredMasters, m.Addr)
+			}
+		}
+		log.Printf("[slave %s] enrolled in region=%s masters=%d", *slaveID, *region, len(discoveredMasters))
+	}
+
+	if *lanDiscover {
+		lCtx, lCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		found, lanErr := discovery.DiscoverMastersLAN(lCtx, *lanAddr, 1500*time.Millisecond)
+		lCancel()
+		if lanErr != nil {
+			log.Printf("[slave] LAN discovery error: %v", lanErr)
+		} else {
+			for _, m := range found {
+				discoveredMasters = append(discoveredMasters, m.GRPCAddr)
+			}
+		}
+	}
+
+	seedInputs := append(discoveredMasters, *mastersCSV, *target)
+	sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	resolvedMasters, srvErr := discovery.ResolveMasterSeeds(sCtx, seedInputs, *discoverySRV)
+	sCancel()
+	if srvErr != nil {
+		log.Printf("[slave] DNS SRV discovery warning: %v", srvErr)
+	}
+	if len(resolvedMasters) == 0 {
+		resolvedMasters = []string{*target}
+	}
+
 	rt, err := edge.NewRuntime(edge.Config{
-		MasterAddr:          *target,
+		MasterAddr:          resolvedMasters[0],
+		MasterAddrs:         resolvedMasters,
 		SlaveID:             *slaveID,
 		Region:              *region,
 		CertFile:            *cert,
@@ -142,4 +205,16 @@ func resolvePayloadKeyHex(keyFile, keyHex string) (string, error) {
 		return "", errors.New("payload key file is empty")
 	}
 	return val, nil
+}
+
+func resolveSlaveID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s != "" && !strings.EqualFold(s, "auto") {
+		return s
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "node"
+	}
+	return "edge-" + host
 }
