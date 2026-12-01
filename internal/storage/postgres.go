@@ -170,7 +170,8 @@ SET status = EXCLUDED.status, last_seen = NOW();`
 func (s *PostgresStore) UpdateHeartbeat(ctx context.Context, id string) error {
 	const q = `
 UPDATE slaves
-SET status = 'online', last_seen = NOW()
+SET status = CASE WHEN status = 'draining' THEN 'draining' ELSE 'online' END,
+    last_seen = NOW()
 WHERE id = $1;`
 	_, err := s.writeDB().ExecContext(ctx, q, id)
 	return err
