@@ -40,6 +40,7 @@ type peerTransferMeta struct {
 func (e *EdgeServer) UpdatePeers(peers []storage.PeerRecord) {
 	peerMap := make(map[string]storage.PeerRecord, len(peers))
 	ids := make([]string, 0, len(peers))
+	var regionIDs []string
 	for _, p := range peers {
 		if p.SlaveID == "" {
 			continue
@@ -48,13 +49,22 @@ func (e *EdgeServer) UpdatePeers(peers []storage.PeerRecord) {
 		if p.EdgeP2PAddr != "" || p.SlaveID == e.cfg.ID {
 			peerMap[p.SlaveID] = p
 			ids = append(ids, p.SlaveID)
+			if e.cfg.Region != "" && strings.EqualFold(strings.TrimSpace(p.Region), strings.TrimSpace(e.cfg.Region)) {
+				regionIDs = append(regionIDs, p.SlaveID)
+			}
 		}
 	}
 	ring := scheduler.NewHashRing(ids)
+	var regRing *scheduler.HashRing
+	if len(regionIDs) >= 2 {
+		regRing = scheduler.NewHashRing(regionIDs)
+	}
 
 	e.peerMu.Lock()
 	e.peerMap = peerMap
 	e.hashRing = ring
+	e.regionRing = regRing
+	e.regionPeerCount = len(regionIDs)
 	e.peerMu.Unlock()
 	e.guard.SetActiveEdges(len(ids))
 }
@@ -62,8 +72,21 @@ func (e *EdgeServer) UpdatePeers(peers []storage.PeerRecord) {
 func (e *EdgeServer) selectOwnerPeer(cacheKey string) (storage.PeerRecord, bool) {
 	e.peerMu.RLock()
 	ring := e.hashRing
+	regRing := e.regionRing
+	regCount := e.regionPeerCount
 	peerMap := e.peerMap
 	e.peerMu.RUnlock()
+
+	if e.cfg.RegionAwareP2P && regRing != nil && regCount >= 2 {
+		if ownerID, err := regRing.Get(cacheKey); err == nil {
+			if ownerID == e.cfg.ID {
+				return storage.PeerRecord{}, false
+			}
+			if peer, ok := peerMap[ownerID]; ok && peer.EdgeP2PAddr != "" {
+				return peer, true
+			}
+		}
+	}
 
 	if ring == nil || len(peerMap) <= 1 {
 		return storage.PeerRecord{}, false

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
@@ -14,6 +15,14 @@ import (
 type ConfigStore interface {
 	UpsertConfig(ctx context.Context, key, value string) error
 	GetConfig(ctx context.Context, key string) (string, bool, error)
+}
+
+// ClusterAdminStore extends Store with zero-touch enrollment tokens, master inventory, and edge drain state.
+type ClusterAdminStore interface {
+	ListMasters(ctx context.Context) ([]MasterRecord, error)
+	CreateEnrollmentToken(ctx context.Context, tokenHash, edgeIDHint, region string, maxUses int, expiresAt time.Time) error
+	ConsumeEnrollmentToken(ctx context.Context, tokenHash, edgeID string) (region string, ok bool, err error)
+	SetSlaveDraining(ctx context.Context, slaveID string, draining bool) (bool, error)
 }
 
 // CDNStore extends Store with origin policy management, security bans, and edge CDN telemetry.
@@ -303,4 +312,75 @@ func (s *PostgresStore) GetConfig(ctx context.Context, key string) (string, bool
 		return "", false, err
 	}
 	return val, true, nil
+}
+
+func (s *PostgresStore) ListMasters(ctx context.Context) ([]MasterRecord, error) {
+	const q = `
+SELECT id, addr, status, is_leader, started_at, last_seen
+FROM masters
+ORDER BY is_leader DESC, last_seen DESC, id ASC;`
+	rows, err := s.writeDB().QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []MasterRecord
+	for rows.Next() {
+		var m MasterRecord
+		if err := rows.Scan(&m.ID, &m.Addr, &m.Status, &m.IsLeader, &m.StartedAt, &m.LastSeen); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) CreateEnrollmentToken(ctx context.Context, tokenHash, edgeIDHint, region string, maxUses int, expiresAt time.Time) error {
+	if maxUses <= 0 {
+		maxUses = 1
+	}
+	region = strings.TrimSpace(region)
+	if region == "" {
+		region = "default"
+	}
+	const q = `
+INSERT INTO enrollment_tokens (token_hash, edge_id_hint, region, max_uses, uses, expires_at, created_at)
+VALUES ($1, $2, $3, $4, 0, $5, NOW());`
+	_, err := s.writeDB().ExecContext(ctx, q, tokenHash, strings.TrimSpace(edgeIDHint), region, maxUses, expiresAt)
+	return err
+}
+
+func (s *PostgresStore) ConsumeEnrollmentToken(ctx context.Context, tokenHash, edgeID string) (string, bool, error) {
+	const q = `
+UPDATE enrollment_tokens
+SET uses = uses + 1,
+    last_used_at = NOW()
+WHERE token_hash = $1
+  AND uses < max_uses
+  AND expires_at > NOW()
+  AND (edge_id_hint = '' OR edge_id_hint = $2)
+RETURNING region;`
+	var region string
+	err := s.writeDB().QueryRowContext(ctx, q, tokenHash, strings.TrimSpace(edgeID)).Scan(&region)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return region, true, nil
+}
+
+func (s *PostgresStore) SetSlaveDraining(ctx context.Context, slaveID string, draining bool) (bool, error) {
+	status := "online"
+	if draining {
+		status = "draining"
+	}
+	res, err := s.writeDB().ExecContext(ctx, `UPDATE slaves SET status = $2, last_seen = NOW() WHERE id = $1`, strings.TrimSpace(slaveID), status)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

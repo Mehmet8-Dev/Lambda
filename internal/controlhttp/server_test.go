@@ -3,9 +3,16 @@ package controlhttp
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -18,11 +25,20 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
 
+type mockToken struct {
+	edgeHint  string
+	region    string
+	remaining int
+	expiresAt time.Time
+}
+
 type mockStore struct {
 	slaves    []storage.SlaveRecord
 	tasks     map[string]storage.TaskDetail
 	origins   map[string]protocol.OriginRule
 	edges     []protocol.EdgeNodeInfo
+	masters   []storage.MasterRecord
+	tokens    map[string]*mockToken
 	bannedIPs []string
 	configs   map[string]string
 	pgErr     error
@@ -465,5 +481,172 @@ func TestOriginSSRFAndCustomWAFValidation(t *testing.T) {
 	mux.ServeHTTP(okRec, okReq)
 	if okRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on public origin, got %d (%s)", okRec.Code, okRec.Body.String())
+	}
+}
+
+func (m *mockStore) ListMasters(context.Context) ([]storage.MasterRecord, error) {
+	return m.masters, nil
+}
+
+func (m *mockStore) CreateEnrollmentToken(_ context.Context, tokenHash, edgeIDHint, region string, maxUses int, expiresAt time.Time) error {
+	if m.tokens == nil {
+		m.tokens = make(map[string]*mockToken)
+	}
+	m.tokens[tokenHash] = &mockToken{
+		edgeHint:  edgeIDHint,
+		region:    region,
+		remaining: maxUses,
+		expiresAt: expiresAt,
+	}
+	return nil
+}
+
+func (m *mockStore) ConsumeEnrollmentToken(_ context.Context, tokenHash, edgeID string) (string, bool, error) {
+	t, ok := m.tokens[tokenHash]
+	if !ok || t.remaining <= 0 || time.Now().After(t.expiresAt) {
+		return "", false, nil
+	}
+	if t.edgeHint != "" && t.edgeHint != edgeID {
+		return "", false, nil
+	}
+	t.remaining--
+	return t.region, true, nil
+}
+
+func (m *mockStore) SetSlaveDraining(_ context.Context, slaveID string, draining bool) (bool, error) {
+	for i := range m.edges {
+		if m.edges[i].ID == slaveID {
+			if draining {
+				m.edges[i].Status = "draining"
+			} else {
+				m.edges[i].Status = "online"
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func TestEnrollmentTokensEnrollMastersAndDrain(t *testing.T) {
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "lambda-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+
+	store := &mockStore{
+		masters: []storage.MasterRecord{
+			{ID: "master-01", Addr: "10.0.0.1:8443", Status: "online", IsLeader: true},
+			{ID: "master-02", Addr: "10.0.0.2:8443", Status: "online", IsLeader: false},
+		},
+		edges: []protocol.EdgeNodeInfo{
+			{ID: "edge-01", Status: "online"},
+		},
+	}
+	broker := connection.NewBroker()
+	sess := connection.NewSession("edge-01", 8)
+	broker.Register(sess)
+	defer broker.Unregister(sess)
+
+	policy := authorization.NewPolicy(protocol.ActionDrainEdge)
+	mux := http.NewServeMux()
+	NewServer(store, policy).
+		WithBearerToken("test-token").
+		WithBroadcaster(&mockBroadcaster{broker: broker}).
+		WithEnrollmentCA(caCert, caKey, caPEM).
+		RegisterRoutes(mux)
+
+	// 1. GET /api/v1/masters
+	mReq := httptest.NewRequest(http.MethodGet, "/api/v1/masters", nil)
+	authorize(mReq)
+	mRec := httptest.NewRecorder()
+	mux.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK || !bytes.Contains(mRec.Body.Bytes(), []byte("master-02")) {
+		t.Fatalf("expected 200 with masters list, code=%d body=%s", mRec.Code, mRec.Body.String())
+	}
+
+	// 2. POST /api/v1/enrollment-tokens -> mint single-use join token
+	tokReq := httptest.NewRequest(http.MethodPost, "/api/v1/enrollment-tokens", bytes.NewBufferString(`{"region":"nl","max_uses":1,"ttl_seconds":300}`))
+	authorize(tokReq)
+	tokRec := httptest.NewRecorder()
+	mux.ServeHTTP(tokRec, tokReq)
+	if tokRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating enrollment token, got %d (%s)", tokRec.Code, tokRec.Body.String())
+	}
+	var tokResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(tokRec.Body).Decode(&tokResp)
+	if tokResp.Token == "" {
+		t.Fatal("expected non-empty join token")
+	}
+
+	// 3. POST /api/v1/enroll with local ECDSA CSR (no Bearer auth needed!)
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csrDER, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "edge-nl-01"},
+		DNSNames: []string{"edge-nl-01.cdn.internal"},
+	}, leafKey)
+	csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+
+	enrollBody, _ := json.Marshal(map[string]string{
+		"token":   tokResp.Token,
+		"edge_id": "edge-nl-01",
+		"csr_pem": csrPEM,
+	})
+	eReq := httptest.NewRequest(http.MethodPost, "/api/v1/enroll", bytes.NewReader(enrollBody))
+	eRec := httptest.NewRecorder()
+	mux.ServeHTTP(eRec, eReq)
+	if eRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 enroll, got %d (%s)", eRec.Code, eRec.Body.String())
+	}
+	var eResp struct {
+		EdgeID  string                    `json:"edge_id"`
+		Region  string                    `json:"region"`
+		CertPEM string                    `json:"cert_pem"`
+		CAPEM   string                    `json:"ca_pem"`
+		Masters []protocol.MasterNodeInfo `json:"masters"`
+	}
+	_ = json.NewDecoder(eRec.Body).Decode(&eResp)
+	if eResp.Region != "nl" || len(eResp.Masters) != 2 || eResp.CertPEM == "" || eResp.CAPEM == "" {
+		t.Fatalf("unexpected enroll response: %+v", eResp)
+	}
+	block, _ := pem.Decode([]byte(eResp.CertPEM))
+	signedCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || signedCert.Subject.CommonName != "edge-nl-01" {
+		t.Fatalf("expected valid signed cert for edge-nl-01, err=%v cert=%+v", err, signedCert)
+	}
+
+	// Single-use token cannot be reused.
+	eReq2 := httptest.NewRequest(http.MethodPost, "/api/v1/enroll", bytes.NewReader(enrollBody))
+	eRec2 := httptest.NewRecorder()
+	mux.ServeHTTP(eRec2, eReq2)
+	if eRec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on reused single-use join token, got %d", eRec2.Code)
+	}
+
+	// 4. POST /api/v1/edges/{id}/drain + undrain
+	dReq := httptest.NewRequest(http.MethodPost, "/api/v1/edges/edge-01/drain", nil)
+	authorize(dReq)
+	dRec := httptest.NewRecorder()
+	mux.ServeHTTP(dRec, dReq)
+	if dRec.Code != http.StatusOK || store.edges[0].Status != "draining" {
+		t.Fatalf("expected edge-01 draining, code=%d status=%s", dRec.Code, store.edges[0].Status)
+	}
+	env := <-sess.SendCh
+	if env.Headers["action"] != protocol.ActionDrainEdge {
+		t.Fatalf("expected drain_edge broadcast, got %+v", env.Headers)
+	}
+
+	uReq := httptest.NewRequest(http.MethodPost, "/api/v1/edges/edge-01/undrain", nil)
+	authorize(uReq)
+	uRec := httptest.NewRecorder()
+	mux.ServeHTTP(uRec, uReq)
+	if uRec.Code != http.StatusOK || store.edges[0].Status != "online" {
+		t.Fatalf("expected edge-01 online after undrain, code=%d status=%s", uRec.Code, store.edges[0].Status)
 	}
 }

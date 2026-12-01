@@ -718,9 +718,65 @@ func TestEdgeMetricsServerExposition(t *testing.T) {
 		`lambda_edge_cache_hits_total{edge="edge-metrics",region="tr"}`,
 		`lambda_edge_request_duration_seconds_bucket{edge="edge-metrics",region="tr",le="+Inf"}`,
 		`lambda_edge_cache_objects{edge="edge-metrics",region="tr",tier="memory"}`,
+		`lambda_edge_draining{edge="edge-metrics",region="tr"} 0`,
 	} {
 		if !strings.Contains(string(body), want) {
 			t.Fatalf("missing metric %q in:\n%s", want, string(body))
 		}
+	}
+
+	// Draining flips /_lambda/health to 503 and exposes draining=1 telemetry/metric.
+	edge.SetDraining(true)
+	if !edge.IsDraining() || !edge.Telemetry().Draining {
+		t.Fatal("expected edge draining state true")
+	}
+	hRec := httptest.NewRecorder()
+	edge.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/_lambda/health", nil))
+	if hRec.Code != http.StatusServiceUnavailable || !strings.Contains(hRec.Body.String(), `"draining"`) {
+		t.Fatalf("expected 503 draining health response, got %d %s", hRec.Code, hRec.Body.String())
+	}
+}
+
+func TestRegionAwareP2PAndTelemetryTopBlockedIPs(t *testing.T) {
+	cs, err := cache.NewStore(cache.Config{MaxMemoryBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	edge := NewEdgeServer(EdgeConfig{
+		ID:             "edge-tr-1",
+		Region:         "tr",
+		RegionAwareP2P: true,
+		Security:       SecurityConfig{EnableWAF: true},
+	}, cs)
+
+	edge.UpdatePeers([]storage.PeerRecord{
+		{SlaveID: "edge-tr-1", Region: "tr", EdgeP2PAddr: "127.0.0.1:9401"},
+		{SlaveID: "edge-tr-2", Region: "tr", EdgeP2PAddr: "127.0.0.1:9402"},
+		{SlaveID: "edge-jp-1", Region: "jp", EdgeP2PAddr: "127.0.0.1:9403"},
+		{SlaveID: "edge-us-1", Region: "us", EdgeP2PAddr: "127.0.0.1:9404"},
+	})
+
+	// All peer selections must stay inside "tr" (either self=false or edge-tr-2), never jp/us!
+	for i := 0; i < 40; i++ {
+		key := fmt.Sprintf("GET|cdn.example.local|/obj-%d|identity|", i)
+		if peer, ok := edge.selectOwnerPeer(key); ok {
+			if peer.Region != "tr" {
+				t.Fatalf("expected same-region tr peer, got %+v", peer)
+			}
+		}
+	}
+
+	// WAF blocks populate TopBlockedIPs in Telemetry().
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://cdn.example.local/?q=%3Cscript%3E", nil)
+		req.RemoteAddr = "198.51.100.44:1234"
+		rec := httptest.NewRecorder()
+		edge.ServeHTTP(rec, req)
+	}
+	tel := edge.Telemetry()
+	if len(tel.TopBlockedIPs) == 0 || !strings.Contains(tel.TopBlockedIPs[0], "198.51.100.44 (3)") {
+		t.Fatalf("expected TopBlockedIPs to contain 198.51.100.44 (3), got %+v", tel.TopBlockedIPs)
 	}
 }

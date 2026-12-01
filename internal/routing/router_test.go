@@ -295,3 +295,15 @@ func TestRouterSyncFromControlPlaneMTLS(t *testing.T) {
 		t.Fatalf("expected edge-mtls selected after mTLS sync, got ok=%v target=%+v", ok, target)
 	}
 }
+
+func TestRouterSkipsDrainingEdge(t *testing.T) {
+	r := NewRouter(Config{})
+	r.UpdateEdges([]protocol.EdgeNodeInfo{
+		{ID: "edge-drain", Status: "draining", Telemetry: protocol.EdgeTelemetry{Region: "tr", HTTPAddr: "127.0.0.1:8081", Draining: true}},
+		{ID: "edge-live", Status: "online", Telemetry: protocol.EdgeTelemetry{Region: "de", HTTPAddr: "127.0.0.1:8082"}},
+	})
+	target, ok := r.SelectEdge("tr")
+	if !ok || target.ID != "edge-live" {
+		t.Fatalf("expected draining tr edge skipped in favor of edge-live, got ok=%v target=%+v", ok, target)
+	}
+}

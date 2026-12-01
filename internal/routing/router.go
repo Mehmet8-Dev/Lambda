@@ -244,7 +244,7 @@ func (r *Router) ListTargets() []EdgeTarget {
 
 	out := make([]EdgeTarget, 0, len(r.edges))
 	for _, e := range r.edges {
-		healthy := e.Status == "online"
+		healthy := e.Status == "online" && !e.Telemetry.Draining
 		var rtt time.Duration
 		if p, ok := r.probes[e.ID]; ok {
 			healthy = healthy && p.healthy

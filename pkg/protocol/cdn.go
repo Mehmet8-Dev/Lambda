@@ -8,6 +8,8 @@ const (
 	ActionPurgeCache   = "purge_cache"
 	ActionConfigSync   = "config_sync"
 	ActionSecuritySync = "security_sync"
+	ActionMasterSync   = "master_sync"
+	ActionDrainEdge    = "drain_edge"
 )
 
 // WAFRule defines a custom RE2-based WAF signature attached to an OriginRule.
@@ -64,20 +66,44 @@ type PurgeRequest struct {
 
 // EdgeTelemetry carries live edge data-plane stats inside heartbeat envelopes.
 type EdgeTelemetry struct {
-	Region       string `json:"region,omitempty"`
-	HTTPAddr     string `json:"http_addr,omitempty"`
-	QUICAddr     string `json:"quic_addr,omitempty"`
-	P2PAddr      string `json:"p2p_addr,omitempty"`
-	CacheHits    uint64 `json:"cache_hits"`
-	CacheMisses  uint64 `json:"cache_misses"`
-	PeerHits     uint64 `json:"peer_hits"`
-	RateLimited  uint64 `json:"rate_limited"`
-	WAFBlocked   uint64 `json:"waf_blocked"`
-	BytesServed  uint64 `json:"bytes_served"`
-	OriginBytes  uint64 `json:"origin_bytes"`
-	ActiveConns  int64  `json:"active_conns"`
-	CacheObjects int64  `json:"cache_objects"`
-	CacheBytes   int64  `json:"cache_bytes"`
+	Region        string   `json:"region,omitempty"`
+	HTTPAddr      string   `json:"http_addr,omitempty"`
+	QUICAddr      string   `json:"quic_addr,omitempty"`
+	P2PAddr       string   `json:"p2p_addr,omitempty"`
+	CacheHits     uint64   `json:"cache_hits"`
+	CacheMisses   uint64   `json:"cache_misses"`
+	PeerHits      uint64   `json:"peer_hits"`
+	RateLimited   uint64   `json:"rate_limited"`
+	WAFBlocked    uint64   `json:"waf_blocked"`
+	BytesServed   uint64   `json:"bytes_served"`
+	OriginBytes   uint64   `json:"origin_bytes"`
+	ActiveConns   int64    `json:"active_conns"`
+	CacheObjects  int64    `json:"cache_objects"`
+	CacheBytes    int64    `json:"cache_bytes"`
+	Draining      bool     `json:"draining,omitempty"`
+	OpenCircuits  int      `json:"open_circuits,omitempty"`
+	CircuitTrips  uint64   `json:"circuit_trips,omitempty"`
+	TopBlockedIPs []string `json:"top_blocked_ips,omitempty"`
+}
+
+// MasterNodeInfo describes an active Control Plane Master instance.
+type MasterNodeInfo struct {
+	ID       string    `json:"id"`
+	Addr     string    `json:"addr"`
+	Status   string    `json:"status"`
+	IsLeader bool      `json:"is_leader"`
+	LastSeen time.Time `json:"last_seen"`
+}
+
+// MasterListPayload pushes the live Master gRPC endpoints to Edge nodes for automatic failover.
+type MasterListPayload struct {
+	Masters []MasterNodeInfo `json:"masters"`
+}
+
+// EdgeDrainPayload instructs an Edge node to enter or leave graceful drain mode.
+type EdgeDrainPayload struct {
+	SlaveID  string `json:"slave_id"`
+	Draining bool   `json:"draining"`
 }
 
 // EdgeNodeInfo combines membership and live CDN telemetry for control/routing APIs.

@@ -2,13 +2,17 @@ package controlhttp
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -31,6 +35,57 @@ type Server struct {
 	broadcaster         ClusterBroadcaster
 	bearerToken         string
 	blockPrivateOrigins bool
+	caCert              *x509.Certificate
+	caKey               crypto.Signer
+	caPEM               string
+}
+
+func (s *Server) WithEnrollmentCA(cert *x509.Certificate, key crypto.Signer, caPEM string) *Server {
+	s.caCert = cert
+	s.caKey = key
+	s.caPEM = caPEM
+	return s
+}
+
+func (s *Server) WithEnrollmentCAFiles(caCertFile, caKeyFile string) error {
+	if strings.TrimSpace(caCertFile) == "" || strings.TrimSpace(caKeyFile) == "" {
+		return nil
+	}
+	certPEM, err := os.ReadFile(caCertFile)
+	if err != nil {
+		return err
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return errors.New("invalid CA certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return err
+	}
+	keyPEM, err := os.ReadFile(caKeyFile)
+	if err != nil {
+		return err
+	}
+	kBlock, _ := pem.Decode(keyPEM)
+	if kBlock == nil {
+		return errors.New("invalid CA private key PEM")
+	}
+	var signer crypto.Signer
+	if k, err := x509.ParseECPrivateKey(kBlock.Bytes); err == nil {
+		signer = k
+	} else if kAny, err := x509.ParsePKCS8PrivateKey(kBlock.Bytes); err == nil {
+		if cs, ok := kAny.(crypto.Signer); ok {
+			signer = cs
+		}
+	} else if kRSA, err := x509.ParsePKCS1PrivateKey(kBlock.Bytes); err == nil {
+		signer = kRSA
+	}
+	if signer == nil {
+		return errors.New("unsupported CA private key format")
+	}
+	s.WithEnrollmentCA(cert, signer, string(certPEM))
+	return nil
 }
 
 func (s *Server) WithBlockPrivateOrigins(block bool) *Server {
@@ -81,6 +136,11 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/config", s.requireAuth(http.HandlerFunc(s.handleGetConfig)))
 	mux.Handle("PUT /api/v1/config", s.requireAuth(http.HandlerFunc(s.handlePutConfig)))
 	mux.Handle("GET /api/v1/edges", s.requireAuth(http.HandlerFunc(s.handleListEdges)))
+	mux.Handle("GET /api/v1/masters", s.requireAuth(http.HandlerFunc(s.handleListMasters)))
+	mux.Handle("POST /api/v1/enrollment-tokens", s.requireAuth(http.HandlerFunc(s.handleCreateEnrollmentToken)))
+	mux.HandleFunc("POST /api/v1/enroll", s.handleEnrollEdge)
+	mux.Handle("POST /api/v1/edges/{id}/drain", s.requireAuth(http.HandlerFunc(s.handleDrainEdge(true))))
+	mux.Handle("POST /api/v1/edges/{id}/undrain", s.requireAuth(http.HandlerFunc(s.handleDrainEdge(false))))
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {

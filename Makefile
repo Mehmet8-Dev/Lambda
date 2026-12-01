@@ -29,6 +29,7 @@ build:
 	go build -o bin/router ./cmd/router
 	go build -o bin/cdnbench ./cmd/cdnbench
 	go build -o bin/benchmark ./cmd/benchmark
+	go build -o bin/lambda-mcp ./cmd/lambda-mcp
 
 run-master:
 	go run ./cmd/master

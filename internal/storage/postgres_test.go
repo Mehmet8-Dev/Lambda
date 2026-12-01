@@ -169,6 +169,34 @@ func TestPostgresStoreLifecycleTasksLeadershipAndCDN(t *testing.T) {
 	if err != nil || len(edges) != 1 || edges[0].Telemetry.CacheHits != 12 {
 		t.Fatalf("unexpected edges: %+v err=%v", edges, err)
 	}
+
+	// ListMasters, EnrollmentToken lifecycle, and SetSlaveDraining preservation across heartbeats
+	masters, err := store.ListMasters(ctx)
+	if err != nil || len(masters) != 2 || !masters[0].IsLeader || masters[0].ID != "master-b" {
+		t.Fatalf("unexpected masters: %+v err=%v", masters, err)
+	}
+	if err := store.CreateEnrollmentToken(ctx, "hash-tok-1", "edge-new", "de", 1, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ConsumeEnrollmentToken(ctx, "hash-tok-1", "wrong-edge"); err != nil || ok {
+		t.Fatalf("expected hint mismatch rejected, ok=%v err=%v", ok, err)
+	}
+	if reg, ok, err := store.ConsumeEnrollmentToken(ctx, "hash-tok-1", "edge-new"); err != nil || !ok || reg != "de" {
+		t.Fatalf("expected token consumed with region=de, reg=%q ok=%v err=%v", reg, ok, err)
+	}
+	if _, ok, err := store.ConsumeEnrollmentToken(ctx, "hash-tok-1", "edge-new"); err != nil || ok {
+		t.Fatalf("expected single-use token exhausted on second consume, ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.SetSlaveDraining(ctx, "edge-01", true); err != nil || !ok {
+		t.Fatalf("SetSlaveDraining(true) failed: ok=%v err=%v", ok, err)
+	}
+	if err := store.UpdateHeartbeat(ctx, "edge-01"); err != nil {
+		t.Fatal(err)
+	}
+	edgesAfterHB, err := store.ListEdges(ctx)
+	if err != nil || len(edgesAfterHB) != 1 || edgesAfterHB[0].Status != "draining" {
+		t.Fatalf("expected edge-01 to remain draining after heartbeat, got %+v err=%v", edgesAfterHB, err)
+	}
 }
 
 func TestClusterBusNotifyAndReconnectCatchUp(t *testing.T) {

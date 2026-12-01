@@ -95,6 +95,7 @@ for m in $(seq 1 "$MASTER_COUNT"); do
     -cert "$LAB_DIR/certs/master.crt" \
     -key "$LAB_DIR/certs/master.key" \
     -ca "$LAB_DIR/certs/ca.crt" \
+    -ca-key "$LAB_DIR/certs/ca.key" \
     -db-primary "$DSN" \
     -control-token-file "$LAB_DIR/control-token" \
     -payload-key-file "$LAB_DIR/payload-key" \
@@ -114,7 +115,8 @@ for idx in $(seq 0 $((MASTER_COUNT - 1))); do
   done
 done
 
-echo "[scale-lab] starting ${EDGE_COUNT} Edge peers across 5 regions distributed across ${MASTER_COUNT} Masters..."
+MASTER_GRPC_CSV="$(IFS=,; echo "${MASTER_GRPC_ADDRS[*]}")"
+echo "[scale-lab] starting ${EDGE_COUNT} Edge peers across 5 regions distributed across ${MASTER_COUNT} Masters (with multi-master failover)..."
 EDGE_TARGETS=()
 EDGE_HTTP_ADDRS=()
 EDGE_METRICS_ADDRS=()
@@ -133,6 +135,7 @@ for i in $(seq 1 "$EDGE_COUNT"); do
 
   ./bin/slave \
     -master "$master_grpc" \
+    -masters "$MASTER_GRPC_CSV" \
     -id "$id" \
     -region "$reg" \
     -cert "$LAB_DIR/certs/${id}.crt" \
@@ -366,7 +369,55 @@ UNBAN_CODE="$(curl -s --cacert "$LAB_DIR/certs/ca.crt" -o /dev/null -w "%{http_c
 echo "  Unban recovery on ${CHECK_EDGE_ADDR} HTTP status: ${UNBAN_CODE}"
 test "$UNBAN_CODE" = "200"
 
+echo "[scale-lab] === Zero-Touch Join Enrollment + Drain + Native MCP Verification ==="
+JOIN_TOKEN="$(curl -fsS -X POST "http://${SURVIVOR_HTTP}/api/v1/enrollment-tokens" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"region":"tr","max_uses":1,"ttl_seconds":300}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
+test -n "$JOIN_TOKEN"
+JOIN_HTTP_PORT=$((EDGE_HTTP_BASE + EDGE_COUNT + 1))
+JOIN_P2P_PORT=$((EDGE_P2P_BASE + EDGE_COUNT + 1))
+mkdir -p "$LAB_DIR/join-certs"
+./bin/slave \
+  -id "edge-join-01" \
+  -join "http://${SURVIVOR_HTTP}" \
+  -join-token "$JOIN_TOKEN" \
+  -cert "$LAB_DIR/join-certs/edge.crt" \
+  -key "$LAB_DIR/join-certs/edge.key" \
+  -ca "$LAB_DIR/join-certs/ca.crt" \
+  -payload-key-file "$LAB_DIR/payload-key" \
+  -edge-addr "127.0.0.1:${JOIN_HTTP_PORT}" \
+  -edge-quic-addr "127.0.0.1:${JOIN_HTTP_PORT}" \
+  -edge-p2p-addr "127.0.0.1:${JOIN_P2P_PORT}" \
+  -cache-dir "$LAB_DIR/cache-join-01" \
+  -cache-mem-mb 8 -cache-disk-mb 32 \
+  >"$LAB_DIR/edge-join-01.log" 2>&1 &
+PIDS+=($!)
+
+for _ in $(seq 1 30); do
+  if curl -fsS --cacert "$LAB_DIR/join-certs/ca.crt" "https://127.0.0.1:${JOIN_HTTP_PORT}/_lambda/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+echo "  Enrolled edge-join-01 healthy via auto-signed CSR cert!"
+
+curl -fsS -X POST "http://${SURVIVOR_HTTP}/api/v1/edges/edge-join-01/drain" -H "Authorization: Bearer $TOKEN" >/dev/null
+sleep 0.3
+DRAIN_CODE="$(curl -s --cacert "$LAB_DIR/join-certs/ca.crt" -o /dev/null -w "%{http_code}" "https://127.0.0.1:${JOIN_HTTP_PORT}/_lambda/health")"
+echo "  edge-join-01 health status during drain: ${DRAIN_CODE}"
+test "$DRAIN_CODE" = "503"
+curl -fsS -X POST "http://${SURVIVOR_HTTP}/api/v1/edges/edge-join-01/undrain" -H "Authorization: Bearer $TOKEN" >/dev/null
+sleep 0.3
+UNDRAIN_CODE="$(curl -s --cacert "$LAB_DIR/join-certs/ca.crt" -o /dev/null -w "%{http_code}" "https://127.0.0.1:${JOIN_HTTP_PORT}/_lambda/health")"
+echo "  edge-join-01 health status after undrain: ${UNDRAIN_CODE}"
+test "$UNDRAIN_CODE" = "200"
+
+MCP_OUT="$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lambda_cluster_status","arguments":{}}}\n' | ./bin/lambda-mcp -control "http://${SURVIVOR_HTTP}" -control-token-file "$LAB_DIR/control-token")"
+echo "  MCP lambda_cluster_status: ${MCP_OUT}"
+printf '%s' "$MCP_OUT" | grep -q '"isError":false'
+
 sleep 5.2
 echo "[scale-lab] Cluster Prometheus summary from promoted Leader (${SURVIVOR_HTTP}/metrics):"
 curl -fsS "http://${SURVIVOR_HTTP}/metrics" | grep -E '^(lambda_cdn_cache_hit_ratio|lambda_cdn_origin_offload_ratio|lambda_tasks_|lambda_pg_stat_activity_connections)' || true
-echo "[scale-lab] SUCCESS: ${EDGE_COUNT} peers + ${MASTER_COUNT} masters verified!"
+echo "[scale-lab] SUCCESS: ${EDGE_COUNT} peers + ${MASTER_COUNT} masters + join + drain + MCP verified!"
