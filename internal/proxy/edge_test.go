@@ -477,6 +477,8 @@ func TestEdgeProductionStreamingRulesWAFAndAdvertise(t *testing.T) {
 		ID:                "edge-prod",
 		Region:            "eu",
 		HTTPAddr:          "127.0.0.1:0",
+		QUICAddr:          "127.0.0.1:0",
+		EnableHTTP3:       true,
 		AdvertiseHTTPAddr: "203.0.113.10:443",
 		AdvertiseQUICAddr: "203.0.113.10:443",
 		AdvertiseP2PAddr:  "203.0.113.10:9443",
@@ -534,6 +536,9 @@ func TestEdgeProductionStreamingRulesWAFAndAdvertise(t *testing.T) {
 	respBig2.Body.Close()
 	if respBig2.Header.Get("X-Cache") != "HIT" || respBig2.Header.Get("X-Cache-Tier") != "disk" || !bytes.Equal(gotBig2, largeBody) {
 		t.Fatalf("expected disk HIT on second request, xcache=%q tier=%q", respBig2.Header.Get("X-Cache"), respBig2.Header.Get("X-Cache-Tier"))
+	}
+	if altSvc := respBig2.Header.Get("Alt-Svc"); altSvc != `h3=":443"; ma=86400` {
+		t.Fatalf("expected advertised Alt-Svc port 443, got %q", altSvc)
 	}
 
 	reqBigRange, _ := http.NewRequest(http.MethodGet, "https://"+boundAddr+"/big.bin", nil)

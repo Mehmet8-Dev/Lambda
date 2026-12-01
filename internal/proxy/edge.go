@@ -185,7 +185,7 @@ func (e *EdgeServer) Start() error {
 			}
 			e.udpConn = udpConn
 			e.quicAddr = udpConn.LocalAddr().String()
-			if _, port, err := net.SplitHostPort(e.quicAddr); err == nil {
+			if _, port, err := net.SplitHostPort(e.QUICAddr()); err == nil && port != "" {
 				e.quicPort = port
 			}
 			h3TLS := http3.ConfigureTLSConfig(h3BaseTLS)
@@ -372,8 +372,11 @@ func (e *EdgeServer) lookupOrigin(host string) (protocol.OriginRule, bool) {
 
 func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/_lambda/health" {
+		e.originMu.RLock()
+		originCount := len(e.origins)
+		e.originMu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","edge_id":"` + strings.ReplaceAll(e.cfg.ID, `"`, ``) + `","region":"` + strings.ReplaceAll(e.cfg.Region, `"`, ``) + `","origins":` + strconv.Itoa(originCount) + `}`))
 		return
 	}
 
