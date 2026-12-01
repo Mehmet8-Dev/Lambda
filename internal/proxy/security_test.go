@@ -135,3 +135,35 @@ func TestSecurityGuardOverridesBodyInspectionAndClusterBans(t *testing.T) {
 		t.Fatalf("expected 429 on 3rd cluster-scaled request, got %+v", res)
 	}
 }
+
+func TestTrustedProxyRightToLeftXFFPreventsSpoofing(t *testing.T) {
+	guard := NewSecurityGuard(SecurityConfig{
+		BlockedIPs:        []string{"198.51.100.44"},
+		TrustProxyHeaders: true,
+		TrustedProxyCIDRs: []string{"10.0.0.0/8"},
+	})
+
+	// 1. Untrusted RemoteAddr cannot spoof X-Forwarded-For to bypass IP ban
+	untrusted := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/", nil)
+	untrusted.RemoteAddr = "198.51.100.44:1234"
+	untrusted.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if res := guard.InspectWithRule(untrusted, nil); res.Allowed || res.RuleID != "ip-blocklist" {
+		t.Fatalf("expected untrusted proxy XFF spoof to still be blocked, got %+v", res)
+	}
+
+	// 2. Trusted proxy forwarding chain: client spoofed 9.9.9.9 on left, real client 198.51.100.44, proxy 10.1.2.3
+	trusted := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/", nil)
+	trusted.RemoteAddr = "10.0.0.5:5555"
+	trusted.Header.Set("X-Forwarded-For", "9.9.9.9, 198.51.100.44, 10.1.2.3")
+	if res := guard.InspectWithRule(trusted, nil); res.Allowed || res.RuleID != "ip-blocklist" {
+		t.Fatalf("expected right-to-left XFF to resolve real client 198.51.100.44 and block, got %+v", res)
+	}
+
+	// 3. Legitimate client behind trusted proxy passes
+	clean := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/", nil)
+	clean.RemoteAddr = "10.0.0.5:5556"
+	clean.Header.Set("X-Forwarded-For", "192.0.2.88, 10.1.2.3")
+	if res := guard.InspectWithRule(clean, nil); !res.Allowed {
+		t.Fatalf("expected clean client behind trusted proxy to pass, got %+v", res)
+	}
+}

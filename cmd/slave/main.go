@@ -53,6 +53,7 @@ func main() {
 	blockedIPs := flag.String("blocked-ips", "", "comma-separated blocked client IPs or CIDRs")
 	blockedUAs := flag.String("blocked-user-agents", "", "comma-separated blocked User-Agent substrings")
 	trustProxyHeaders := flag.Bool("trust-proxy-headers", false, "trust X-Forwarded-For / X-Real-IP for rate limiting")
+	trustedProxies := flag.String("trusted-proxies", "", "comma-separated CIDR/IP allowlist of proxies permitted to forward client IP headers")
 	enableWAF := flag.Bool("waf", true, "enable lightweight Edge WAF rules when -edge-addr is active")
 	flag.Parse()
 
@@ -107,6 +108,7 @@ func main() {
 			BlockedIPs:        edge.SplitCSV(*blockedIPs),
 			BlockedUserAgents: edge.SplitCSV(*blockedUAs),
 			TrustProxyHeaders: *trustProxyHeaders,
+			TrustedProxyCIDRs: edge.SplitCSV(*trustedProxies),
 			EnableWAF:         *enableWAF,
 		},
 	})

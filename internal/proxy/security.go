@@ -24,6 +24,7 @@ type SecurityConfig struct {
 	BlockedIPs        []string
 	BlockedUserAgents []string
 	TrustProxyHeaders bool
+	TrustedProxyCIDRs []string
 	EnableWAF         bool
 	MaxURILength      int
 }
@@ -49,6 +50,8 @@ type SecurityGuard struct {
 	cfg          SecurityConfig
 	blockedNets  []*net.IPNet
 	blockedExact []net.IP
+	trustedNets  []*net.IPNet
+	trustedExact []net.IP
 
 	dynMu           sync.RWMutex
 	dynBlockedNets  []*net.IPNet
@@ -77,7 +80,8 @@ func NewSecurityGuard(cfg SecurityConfig) *SecurityGuard {
 		lastSweep: time.Now(),
 	}
 	g.activeEdges.Store(1)
-	g.blockedExact, g.blockedNets = parseBlockedIPs(cfg.BlockedIPs)
+	g.blockedExact, g.blockedNets = parseIPList(cfg.BlockedIPs)
+	g.trustedExact, g.trustedNets = parseIPList(cfg.TrustedProxyCIDRs)
 	return g
 }
 
@@ -86,7 +90,7 @@ func (g *SecurityGuard) SetClusterBlockedIPs(ips []string) {
 	if g == nil {
 		return
 	}
-	exact, nets := parseBlockedIPs(ips)
+	exact, nets := parseIPList(ips)
 	g.dynMu.Lock()
 	g.dynBlockedExact = exact
 	g.dynBlockedNets = nets
@@ -116,7 +120,7 @@ func (g *SecurityGuard) InspectWithRule(r *http.Request, rule *protocol.OriginRu
 	if g == nil {
 		return InspectionResult{Allowed: true}
 	}
-	clientIPStr := extractClientIP(r, g.cfg.TrustProxyHeaders)
+	clientIPStr := g.extractClientIP(r)
 	if ip := net.ParseIP(clientIPStr); ip != nil && g.isBlockedIP(ip) {
 		return InspectionResult{Allowed: false, RuleID: "ip-blocklist", StatusCode: http.StatusForbidden}
 	}
@@ -188,29 +192,12 @@ func (g *SecurityGuard) effectiveRateLimit(rule *protocol.OriginRule) (rps float
 }
 
 func (g *SecurityGuard) isBlockedIP(ip net.IP) bool {
-	for _, b := range g.blockedExact {
-		if b.Equal(ip) {
-			return true
-		}
-	}
-	for _, n := range g.blockedNets {
-		if n.Contains(ip) {
-			return true
-		}
+	if ipMatchesList(ip, g.blockedExact, g.blockedNets) {
+		return true
 	}
 	g.dynMu.RLock()
 	defer g.dynMu.RUnlock()
-	for _, b := range g.dynBlockedExact {
-		if b.Equal(ip) {
-			return true
-		}
-	}
-	for _, n := range g.dynBlockedNets {
-		if n.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return ipMatchesList(ip, g.dynBlockedExact, g.dynBlockedNets)
 }
 
 func (g *SecurityGuard) allowIP(key string, rps float64, burst int) bool {
@@ -328,7 +315,7 @@ func matchPayloadPatterns(samples []string, isDisabled func(string) bool) (strin
 	return "", true
 }
 
-func parseBlockedIPs(ips []string) ([]net.IP, []*net.IPNet) {
+func parseIPList(ips []string) ([]net.IP, []*net.IPNet) {
 	var exact []net.IP
 	var nets []*net.IPNet
 	for _, entry := range ips {
@@ -347,21 +334,63 @@ func parseBlockedIPs(ips []string) ([]net.IP, []*net.IPNet) {
 	return exact, nets
 }
 
-func extractClientIP(r *http.Request, trustProxy bool) string {
-	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if ip := strings.TrimSpace(first); ip != "" {
-				return ip
+func ipMatchesList(ip net.IP, exact []net.IP, nets []*net.IPNet) bool {
+	if ip == nil {
+		return false
+	}
+	for _, b := range exact {
+		if b.Equal(ip) {
+			return true
+		}
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *SecurityGuard) isTrustedProxy(ip net.IP) bool {
+	return ipMatchesList(ip, g.trustedExact, g.trustedNets)
+}
+
+func (g *SecurityGuard) extractClientIP(r *http.Request) string {
+	remoteStr := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remoteStr); err == nil {
+		remoteStr = host
+	}
+	if !g.cfg.TrustProxyHeaders {
+		return remoteStr
+	}
+
+	hasTrustedList := len(g.trustedExact) > 0 || len(g.trustedNets) > 0
+	if hasTrustedList {
+		remoteIP := net.ParseIP(remoteStr)
+		if !g.isTrustedProxy(remoteIP) {
+			return remoteStr
+		}
+	}
+
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		// Walk right-to-left so spoofed leftmost client entries are never trusted.
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			ip := net.ParseIP(candidate)
+			if ip == nil {
+				continue
 			}
-		}
-		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
-			return xrip
+			if hasTrustedList && g.isTrustedProxy(ip) {
+				continue
+			}
+			return ip.String()
 		}
 	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil {
-		return host
+	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+		if ip := net.ParseIP(xrip); ip != nil {
+			return ip.String()
+		}
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return remoteStr
 }
