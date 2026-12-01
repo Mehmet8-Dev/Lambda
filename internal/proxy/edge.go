@@ -514,7 +514,7 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// Cooperative HashRing P2P fetch / Origin Shield.
 		if peer, ok := e.selectOwnerPeer(cacheKey); ok {
-			if fetched, peerStatus, err := e.fetchFromPeer(r.Context(), peer, r.Method, host, normPath, enc, varySig, cacheKey); err == nil {
+			if fetched, peerStatus, err := e.fetchFromPeer(r.Context(), peer, rule, r.Header, r.Method, host, normPath, enc, varySig, cacheKey); err == nil {
 				openFn := fetched.open
 				tier := ""
 				if !fetched.streamedDisk {

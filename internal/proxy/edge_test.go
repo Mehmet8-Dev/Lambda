@@ -345,6 +345,98 @@ func TestCooperativeP2PCachingAcrossEdges(t *testing.T) {
 	}
 }
 
+func TestCooperativeP2PVaryPropagationAndZeroMaxObjectBytes(t *testing.T) {
+	pool, srvTLS, cliTLS := genEdgeTestTLS(t, "edge-a", "edge-b")
+
+	var originHits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHits.Add(1)
+		lang := r.Header.Get("Accept-Language")
+		if lang == "" {
+			lang = "default"
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("Vary", "Accept-Language")
+		_, _ = fmt.Fprintf(w, "lang=%s:%s", lang, r.URL.Path)
+	}))
+	defer origin.Close()
+
+	// Intentionally leave MaxObjectBytes=0 (default) and VaryHeaders=["Accept-Language"].
+	rules := []protocol.OriginRule{{
+		Host:              "cdn.example.local",
+		OriginURL:         origin.URL,
+		DefaultTTLSeconds: 60,
+		VaryHeaders:       []string{"Accept-Language"},
+	}}
+
+	ids := []string{"edge-a", "edge-b"}
+	edges := make([]*EdgeServer, 0, 2)
+	peers := make([]storage.PeerRecord, 0, 2)
+	for _, id := range ids {
+		cs, err := cache.NewStore(cache.Config{MaxMemoryBytes: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pubTLS := srvTLS[id].Clone()
+		pubTLS.ClientAuth = tls.NoClientCert
+		e := NewEdgeServer(EdgeConfig{
+			ID:           id,
+			HTTPAddr:     "127.0.0.1:0",
+			P2PAddr:      "127.0.0.1:0",
+			EdgeTLS:      pubTLS,
+			P2PServerTLS: srvTLS[id],
+			P2PClientTLS: cliTLS[id],
+		}, cs)
+		e.UpdateOrigins(rules)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func(srv *EdgeServer) { _ = srv.Shutdown(context.Background()) }(e)
+		edges = append(edges, e)
+		peers = append(peers, storage.PeerRecord{SlaveID: id, EdgeHTTPAddr: e.HTTPAddr(), EdgeP2PAddr: e.P2PAddr()})
+	}
+	for _, e := range edges {
+		e.UpdatePeers(peers)
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "cdn.example.local"}},
+	}
+
+	// Hit both edges for lang=tr; Shield edge must receive Accept-Language=tr and cache it locally too!
+	for _, edgeSrv := range edges {
+		req, _ := http.NewRequest(http.MethodGet, "https://"+edgeSrv.HTTPAddr()+"/greet", nil)
+		req.Host = "cdn.example.local"
+		req.Header.Set("Accept-Language", "tr")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(b) != "lang=tr:/greet" {
+			t.Fatalf("expected lang=tr:/greet, got %q", string(b))
+		}
+	}
+	// Hit the other edge again with lang=fr -> must get French variant, not Turkish poison.
+	reqFR, _ := http.NewRequest(http.MethodGet, "https://"+edges[1].HTTPAddr()+"/greet", nil)
+	reqFR.Host = "cdn.example.local"
+	reqFR.Header.Set("Accept-Language", "fr")
+	respFR, err := client.Do(reqFR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bFR, _ := io.ReadAll(respFR.Body)
+	respFR.Body.Close()
+	if string(bFR) != "lang=fr:/greet" {
+		t.Fatalf("expected lang=fr:/greet, got %q", string(bFR))
+	}
+	if originHits.Load() != 2 {
+		t.Fatalf("expected 2 origin hits (1 tr + 1 fr across cluster), got %d", originHits.Load())
+	}
+}
+
 func TestEdgeProductionStreamingRulesWAFAndAdvertise(t *testing.T) {
 	pool, srvTLS, _ := genEdgeTestTLS(t, "edge-prod")
 	edgeServerTLS := srvTLS["edge-prod"].Clone()

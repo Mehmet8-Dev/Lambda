@@ -16,6 +16,7 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/internal/cache"
 	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
 
 const (
@@ -78,7 +79,13 @@ func (e *EdgeServer) selectOwnerPeer(cacheKey string) (storage.PeerRecord, bool)
 	return peer, true
 }
 
-func (e *EdgeServer) fetchFromPeer(ctx context.Context, peer storage.PeerRecord, method, host, pathAndQuery, enc, varySig, cacheKey string) (fetchedObject, string, error) {
+func (e *EdgeServer) fetchFromPeer(
+	ctx context.Context,
+	peer storage.PeerRecord,
+	rule protocol.OriginRule,
+	clientHeaders http.Header,
+	method, host, pathAndQuery, enc, varySig, cacheKey string,
+) (fetchedObject, string, error) {
 	if e.p2pClient == nil {
 		return fetchedObject{}, "", errors.New("p2p client not configured")
 	}
@@ -103,6 +110,17 @@ func (e *EdgeServer) fetchFromPeer(ctx context.Context, peer storage.PeerRecord,
 		return fetchedObject{}, "", err
 	}
 	req.Header.Set(headerPeerFetch, e.cfg.ID)
+	for _, hName := range rule.VaryHeaders {
+		for _, part := range strings.Split(hName, ",") {
+			part = http.CanonicalHeaderKey(strings.TrimSpace(part))
+			if part == "" || part == "Accept-Encoding" {
+				continue
+			}
+			for _, v := range clientHeaders.Values(part) {
+				req.Header.Add(part, v)
+			}
+		}
+	}
 
 	resp, err := e.p2pClient.Do(req)
 	if err != nil {
@@ -225,7 +243,11 @@ func (e *EdgeServer) handlePeerFetch(w http.ResponseWriter, r *http.Request) {
 		}
 		openFn := fetched.open
 		if !fetched.streamedDisk {
-			if fetched.cacheable && int64(len(fetched.body)) <= rule.MaxObjectBytes {
+			maxPut := rule.MaxObjectBytes
+			if maxPut <= 0 {
+				maxPut = e.cfg.MaxFetchBytes
+			}
+			if fetched.cacheable && (maxPut <= 0 || int64(len(fetched.body)) <= maxPut) {
 				_ = e.cache.Put(fetched.entry, fetched.body)
 			}
 			bodyCopy := fetched.body
