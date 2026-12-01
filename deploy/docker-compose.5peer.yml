@@ -1,0 +1,279 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lambda-5peer-postgres
+    restart: unless-stopped
+    command: ["postgres", "-p", "5099"]
+    environment:
+      POSTGRES_USER: lambda
+      POSTGRES_PASSWORD: lambda
+      POSTGRES_DB: lambda
+    ports:
+      - "127.0.0.1:5399:5099"
+    volumes:
+      - pgdata_5peer:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lambda -d lambda -p 5099"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  origin:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-origin
+    entrypoint: ["/usr/local/bin/lambda-cdnbench"]
+    command: ["-serve-origin=:19009"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:19009:19009"
+
+  master:
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-master
+    entrypoint: ["/usr/local/bin/lambda-master"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - -master-id=master-01
+      - -addr=:8443
+      - -advertise-grpc=master:8443
+      - -metrics-addr=0.0.0.0:9090
+      - -cert=/run/secrets/master.crt
+      - -key=/run/secrets/master.key
+      - -ca=/run/secrets/ca.crt
+      - -ca-key=/run/secrets/ca.key
+      - -db-primary=postgres://lambda:lambda@postgres:5099/lambda?sslmode=disable
+      - -control-token-file=/run/secrets/control-token
+      - -payload-key-file=/run/secrets/payload-key
+      - -log-format=json
+    ports:
+      - "127.0.0.1:18440:8443"
+      - "127.0.0.1:19090:9090"
+    volumes:
+      - ./lab-secrets:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/healthz >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  edge-tr:
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-edge-tr
+    entrypoint: ["/usr/local/bin/lambda-edge"]
+    restart: unless-stopped
+    depends_on:
+      master:
+        condition: service_healthy
+    command:
+      - -master=master:8443
+      - -sni=lambda-master
+      - -id=edge-tr
+      - -region=tr
+      - -cert=/run/secrets/edge-tr.crt
+      - -key=/run/secrets/edge-tr.key
+      - -ca=/run/secrets/ca.crt
+      - -payload-key-file=/run/secrets/payload-key
+      - -edge-addr=:8444
+      - -edge-quic-addr=:8444
+      - -edge-p2p-addr=:9444
+      - -edge-metrics-addr=0.0.0.0:9100
+      - -advertise-edge-addr=edge-tr:8444
+      - -advertise-quic-addr=edge-tr:8444
+      - -advertise-p2p-addr=edge-tr:9444
+      - -cache-dir=/var/cache/lambda
+      - -cache-mem-mb=64
+      - -cache-disk-mb=256
+      - -waf=true
+      - -log-format=json
+    ports:
+      - "127.0.0.1:18444:8444/tcp"
+      - "127.0.0.1:18444:8444/udp"
+      - "127.0.0.1:19101:9100"
+    volumes:
+      - ./lab-secrets:/run/secrets:ro
+      - edge_tr_cache:/var/cache/lambda
+
+  edge-de:
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-edge-de
+    entrypoint: ["/usr/local/bin/lambda-edge"]
+    restart: unless-stopped
+    depends_on:
+      master:
+        condition: service_healthy
+    command:
+      - -master=master:8443
+      - -sni=lambda-master
+      - -id=edge-de
+      - -region=de
+      - -cert=/run/secrets/edge-de.crt
+      - -key=/run/secrets/edge-de.key
+      - -ca=/run/secrets/ca.crt
+      - -payload-key-file=/run/secrets/payload-key
+      - -edge-addr=:8445
+      - -edge-quic-addr=:8445
+      - -edge-p2p-addr=:9445
+      - -edge-metrics-addr=0.0.0.0:9100
+      - -advertise-edge-addr=edge-de:8445
+      - -advertise-quic-addr=edge-de:8445
+      - -advertise-p2p-addr=edge-de:9445
+      - -cache-dir=/var/cache/lambda
+      - -cache-mem-mb=64
+      - -cache-disk-mb=256
+      - -waf=true
+      - -log-format=json
+    ports:
+      - "127.0.0.1:18445:8445/tcp"
+      - "127.0.0.1:18445:8445/udp"
+      - "127.0.0.1:19102:9100"
+    volumes:
+      - ./lab-secrets:/run/secrets:ro
+      - edge_de_cache:/var/cache/lambda
+
+  edge-nl:
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-edge-nl
+    entrypoint: ["/usr/local/bin/lambda-edge"]
+    restart: unless-stopped
+    depends_on:
+      master:
+        condition: service_healthy
+    command:
+      - -master=master:8443
+      - -sni=lambda-master
+      - -id=edge-nl
+      - -region=nl
+      - -cert=/run/secrets/edge-nl.crt
+      - -key=/run/secrets/edge-nl.key
+      - -ca=/run/secrets/ca.crt
+      - -payload-key-file=/run/secrets/payload-key
+      - -edge-addr=:8446
+      - -edge-quic-addr=:8446
+      - -edge-p2p-addr=:9446
+      - -edge-metrics-addr=0.0.0.0:9100
+      - -advertise-edge-addr=edge-nl:8446
+      - -advertise-quic-addr=edge-nl:8446
+      - -advertise-p2p-addr=edge-nl:9446
+      - -cache-dir=/var/cache/lambda
+      - -cache-mem-mb=64
+      - -cache-disk-mb=256
+      - -waf=true
+      - -log-format=json
+    ports:
+      - "127.0.0.1:18446:8446/tcp"
+      - "127.0.0.1:18446:8446/udp"
+      - "127.0.0.1:19103:9100"
+    volumes:
+      - ./lab-secrets:/run/secrets:ro
+      - edge_nl_cache:/var/cache/lambda
+
+  edge-us:
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-edge-us
+    entrypoint: ["/usr/local/bin/lambda-edge"]
+    restart: unless-stopped
+    depends_on:
+      master:
+        condition: service_healthy
+    command:
+      - -master=master:8443
+      - -sni=lambda-master
+      - -id=edge-us
+      - -region=us
+      - -cert=/run/secrets/edge-us.crt
+      - -key=/run/secrets/edge-us.key
+      - -ca=/run/secrets/ca.crt
+      - -payload-key-file=/run/secrets/payload-key
+      - -edge-addr=:8447
+      - -edge-quic-addr=:8447
+      - -edge-p2p-addr=:9447
+      - -edge-metrics-addr=0.0.0.0:9100
+      - -advertise-edge-addr=edge-us:8447
+      - -advertise-quic-addr=edge-us:8447
+      - -advertise-p2p-addr=edge-us:9447
+      - -cache-dir=/var/cache/lambda
+      - -cache-mem-mb=64
+      - -cache-disk-mb=256
+      - -waf=true
+      - -log-format=json
+    ports:
+      - "127.0.0.1:18447:8447/tcp"
+      - "127.0.0.1:18447:8447/udp"
+      - "127.0.0.1:19104:9100"
+    volumes:
+      - ./lab-secrets:/run/secrets:ro
+      - edge_us_cache:/var/cache/lambda
+
+  edge-jp:
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-edge-jp
+    entrypoint: ["/usr/local/bin/lambda-edge"]
+    restart: unless-stopped
+    depends_on:
+      master:
+        condition: service_healthy
+    command:
+      - -master=master:8443
+      - -sni=lambda-master
+      - -id=edge-jp
+      - -region=jp
+      - -cert=/run/secrets/edge-jp.crt
+      - -key=/run/secrets/edge-jp.key
+      - -ca=/run/secrets/ca.crt
+      - -payload-key-file=/run/secrets/payload-key
+      - -edge-addr=:8448
+      - -edge-quic-addr=:8448
+      - -edge-p2p-addr=:9448
+      - -edge-metrics-addr=0.0.0.0:9100
+      - -advertise-edge-addr=edge-jp:8448
+      - -advertise-quic-addr=edge-jp:8448
+      - -advertise-p2p-addr=edge-jp:9448
+      - -cache-dir=/var/cache/lambda
+      - -cache-mem-mb=64
+      - -cache-disk-mb=256
+      - -waf=true
+      - -log-format=json
+    ports:
+      - "127.0.0.1:18448:8448/tcp"
+      - "127.0.0.1:18448:8448/udp"
+      - "127.0.0.1:19105:9100"
+    volumes:
+      - ./lab-secrets:/run/secrets:ro
+      - edge_jp_cache:/var/cache/lambda
+
+  router:
+    image: lambda-cdn:5peer
+    container_name: lambda-5peer-router
+    entrypoint: ["/usr/local/bin/lambda-router"]
+    restart: unless-stopped
+    depends_on:
+      master:
+        condition: service_healthy
+    command:
+      - -control=http://master:9090
+      - -control-token-file=/run/secrets/control-token
+      - -http-addr=:8080
+      - -mode=proxy
+      - -dns-addr=:1053
+      - -domain=cdn.example.local
+      - -ca=/run/secrets/ca.crt
+      - -log-format=json
+    ports:
+      - "127.0.0.1:18070:8080/tcp"
+      - "127.0.0.1:11053:1053/udp"
+    volumes:
+      - ./lab-secrets:/run/secrets:ro
+
+volumes:
+  pgdata_5peer:
+  edge_tr_cache:
+  edge_de_cache:
+  edge_nl_cache:
+  edge_us_cache:
+  edge_jp_cache:
