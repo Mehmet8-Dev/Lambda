@@ -197,6 +197,26 @@ func TestPostgresStoreLifecycleTasksLeadershipAndCDN(t *testing.T) {
 	if err != nil || len(edgesAfterHB) != 1 || edgesAfterHB[0].Status != "draining" {
 		t.Fatalf("expected edge-01 to remain draining after heartbeat, got %+v err=%v", edgesAfterHB, err)
 	}
+
+	// RBAC API tokens lifecycle
+	if err := store.CreateAPIToken(ctx, APITokenRecord{
+		TokenHash: "api-hash-purge-1",
+		Name:      "ci-purge",
+		Role:      "purge",
+		CreatedBy: "bootstrap-admin",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok, err := store.LookupAPIToken(ctx, "api-hash-purge-1")
+	if err != nil || !ok || tok.Role != "purge" || tok.Name != "ci-purge" {
+		t.Fatalf("LookupAPIToken failed: tok=%+v ok=%v err=%v", tok, ok, err)
+	}
+	if revoked, err := store.RevokeAPIToken(ctx, "ci-purge"); err != nil || !revoked {
+		t.Fatalf("RevokeAPIToken failed: revoked=%v err=%v", revoked, err)
+	}
+	if _, ok, err := store.LookupAPIToken(ctx, "api-hash-purge-1"); err != nil || ok {
+		t.Fatalf("expected revoked token rejected, ok=%v err=%v", ok, err)
+	}
 }
 
 func TestClusterBusNotifyAndReconnectCatchUp(t *testing.T) {

@@ -101,7 +101,7 @@ func (s *Server) handleUpsertOrigin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delivered := s.broadcastOrigins(ctx, cs)
-	_ = s.store.LogAudit(ctx, "master", "origin_upsert", "ok", req.Host+" -> "+req.OriginURL)
+	_ = s.store.LogAudit(ctx, auditActor(r), "origin_upsert", "ok", req.Host+" -> "+req.OriginURL)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "synced",
 		"host":      req.Host,
@@ -132,7 +132,7 @@ func (s *Server) handleDeleteOrigin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delivered := s.broadcastOrigins(ctx, cs)
-	_ = s.store.LogAudit(ctx, "master", "origin_delete", "ok", host)
+	_ = s.store.LogAudit(ctx, auditActor(r), "origin_delete", "ok", host)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "host": host, "delivered": delivered})
 }
 
@@ -196,7 +196,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	delivered, _ := s.broadcastAction(ctx, protocol.ActionPurgeCache, raw)
-	_ = s.store.LogAudit(ctx, "master", protocol.ActionPurgeCache, "ok", req.Host+req.Path+" ("+req.Mode+")")
+	_ = s.store.LogAudit(ctx, auditActor(r), protocol.ActionPurgeCache, "ok", req.Host+req.Path+" ("+req.Mode+")")
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":    "dispatched",
 		"host":      req.Host,
@@ -267,7 +267,7 @@ func (s *Server) handleSecurityBans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delivered, _ := s.broadcastAction(ctx, protocol.ActionSecuritySync, raw)
-	_ = s.store.LogAudit(ctx, "master", protocol.ActionSecuritySync, "ok", strings.Join(req.BlockedIPs, ","))
+	_ = s.store.LogAudit(ctx, auditActor(r), protocol.ActionSecuritySync, "ok", strings.Join(req.BlockedIPs, ","))
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":      "synced",
 		"blocked_ips": len(req.BlockedIPs),
@@ -335,7 +335,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	delivered, _ := s.broadcastAction(ctx, protocol.ActionConfigSync, raw)
-	_ = s.store.LogAudit(ctx, "master", protocol.ActionConfigSync, "ok", string(raw))
+	_ = s.store.LogAudit(ctx, auditActor(r), protocol.ActionConfigSync, "ok", string(raw))
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "synced", "delivered": delivered})
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/rand"
-	"crypto/subtle"
 	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
@@ -122,41 +121,28 @@ func NewServer(store storage.Store, policy *authorization.Policy) *Server {
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.Handle("GET /api/v1/slaves", s.requireAuth(http.HandlerFunc(s.handleListSlaves)))
-	mux.Handle("POST /api/v1/tasks", s.requireAuth(http.HandlerFunc(s.handleCreateTask)))
-	mux.Handle("GET /api/v1/tasks/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTask)))
-	mux.Handle("POST /api/v1/shards", s.requireAuth(http.HandlerFunc(s.handleCreateShards)))
-	mux.Handle("GET /api/v1/origins", s.requireAuth(http.HandlerFunc(s.handleListOrigins)))
-	mux.Handle("PUT /api/v1/origins", s.requireAuth(http.HandlerFunc(s.handleUpsertOrigin)))
-	mux.Handle("POST /api/v1/origins", s.requireAuth(http.HandlerFunc(s.handleUpsertOrigin)))
-	mux.Handle("DELETE /api/v1/origins/{host}", s.requireAuth(http.HandlerFunc(s.handleDeleteOrigin)))
-	mux.Handle("POST /api/v1/purge", s.requireAuth(http.HandlerFunc(s.handlePurge)))
-	mux.Handle("GET /api/v1/security/bans", s.requireAuth(http.HandlerFunc(s.handleListSecurityBans)))
-	mux.Handle("POST /api/v1/security/bans", s.requireAuth(http.HandlerFunc(s.handleSecurityBans)))
-	mux.Handle("GET /api/v1/config", s.requireAuth(http.HandlerFunc(s.handleGetConfig)))
-	mux.Handle("PUT /api/v1/config", s.requireAuth(http.HandlerFunc(s.handlePutConfig)))
-	mux.Handle("GET /api/v1/edges", s.requireAuth(http.HandlerFunc(s.handleListEdges)))
-	mux.Handle("GET /api/v1/masters", s.requireAuth(http.HandlerFunc(s.handleListMasters)))
-	mux.Handle("POST /api/v1/enrollment-tokens", s.requireAuth(http.HandlerFunc(s.handleCreateEnrollmentToken)))
+	mux.Handle("GET /api/v1/slaves", s.requireScope("read", http.HandlerFunc(s.handleListSlaves)))
+	mux.Handle("POST /api/v1/tasks", s.requireScope("tasks:write", http.HandlerFunc(s.handleCreateTask)))
+	mux.Handle("GET /api/v1/tasks/{id}", s.requireScope("read", http.HandlerFunc(s.handleGetTask)))
+	mux.Handle("POST /api/v1/shards", s.requireScope("tasks:write", http.HandlerFunc(s.handleCreateShards)))
+	mux.Handle("GET /api/v1/origins", s.requireScope("read", http.HandlerFunc(s.handleListOrigins)))
+	mux.Handle("PUT /api/v1/origins", s.requireScope("origins:write", http.HandlerFunc(s.handleUpsertOrigin)))
+	mux.Handle("POST /api/v1/origins", s.requireScope("origins:write", http.HandlerFunc(s.handleUpsertOrigin)))
+	mux.Handle("DELETE /api/v1/origins/{host}", s.requireScope("origins:write", http.HandlerFunc(s.handleDeleteOrigin)))
+	mux.Handle("POST /api/v1/purge", s.requireScope("purge:write", http.HandlerFunc(s.handlePurge)))
+	mux.Handle("GET /api/v1/security/bans", s.requireScope("read", http.HandlerFunc(s.handleListSecurityBans)))
+	mux.Handle("POST /api/v1/security/bans", s.requireScope("security:write", http.HandlerFunc(s.handleSecurityBans)))
+	mux.Handle("GET /api/v1/config", s.requireScope("read", http.HandlerFunc(s.handleGetConfig)))
+	mux.Handle("PUT /api/v1/config", s.requireScope("config:write", http.HandlerFunc(s.handlePutConfig)))
+	mux.Handle("GET /api/v1/edges", s.requireScope("read", http.HandlerFunc(s.handleListEdges)))
+	mux.Handle("GET /api/v1/masters", s.requireScope("read", http.HandlerFunc(s.handleListMasters)))
+	mux.Handle("POST /api/v1/enrollment-tokens", s.requireScope("enroll:write", http.HandlerFunc(s.handleCreateEnrollmentToken)))
 	mux.HandleFunc("POST /api/v1/enroll", s.handleEnrollEdge)
-	mux.Handle("POST /api/v1/edges/{id}/drain", s.requireAuth(http.HandlerFunc(s.handleDrainEdge(true))))
-	mux.Handle("POST /api/v1/edges/{id}/undrain", s.requireAuth(http.HandlerFunc(s.handleDrainEdge(false))))
-}
-
-func (s *Server) requireAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.bearerToken == "" {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "control API is not configured"})
-			return
-		}
-		provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.bearerToken)) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	mux.Handle("POST /api/v1/edges/{id}/drain", s.requireScope("edges:drain", http.HandlerFunc(s.handleDrainEdge(true))))
+	mux.Handle("POST /api/v1/edges/{id}/undrain", s.requireScope("edges:drain", http.HandlerFunc(s.handleDrainEdge(false))))
+	mux.Handle("GET /api/v1/tokens", s.requireScope("tokens:read", http.HandlerFunc(s.handleListAPITokens)))
+	mux.Handle("POST /api/v1/tokens", s.requireScope("tokens:write", http.HandlerFunc(s.handleCreateAPIToken)))
+	mux.Handle("DELETE /api/v1/tokens/{name}", s.requireScope("tokens:write", http.HandlerFunc(s.handleRevokeAPIToken)))
 }
 
 type createShardsRequest struct {

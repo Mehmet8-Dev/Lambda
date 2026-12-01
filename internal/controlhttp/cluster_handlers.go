@@ -96,7 +96,7 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = s.store.LogAudit(ctx, "master", "enrollment_token_create", "ok", req.Region)
+	_ = s.store.LogAudit(ctx, auditActor(r), "enrollment_token_create", "ok", req.Region)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":        plainToken,
 		"edge_id_hint": req.EdgeIDHint,

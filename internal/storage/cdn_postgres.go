@@ -25,6 +25,27 @@ type ClusterAdminStore interface {
 	SetSlaveDraining(ctx context.Context, slaveID string, draining bool) (bool, error)
 }
 
+// APITokenRecord represents a scoped RBAC token for Control REST API authentication.
+type APITokenRecord struct {
+	TokenHash  string     `json:"-"`
+	Name       string     `json:"name"`
+	Role       string     `json:"role"`
+	Scopes     string     `json:"scopes,omitempty"`
+	CreatedBy  string     `json:"created_by"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// TokenStore manages scoped Control Plane API tokens.
+type TokenStore interface {
+	CreateAPIToken(ctx context.Context, rec APITokenRecord) error
+	LookupAPIToken(ctx context.Context, tokenHash string) (APITokenRecord, bool, error)
+	ListAPITokens(ctx context.Context) ([]APITokenRecord, error)
+	RevokeAPIToken(ctx context.Context, name string) (bool, error)
+}
+
 // CDNStore extends Store with origin policy management, security bans, and edge CDN telemetry.
 type CDNStore interface {
 	UpsertOrigin(ctx context.Context, rule protocol.OriginRule) error
@@ -378,6 +399,77 @@ func (s *PostgresStore) SetSlaveDraining(ctx context.Context, slaveID string, dr
 		status = "draining"
 	}
 	res, err := s.writeDB().ExecContext(ctx, `UPDATE slaves SET status = $2, last_seen = NOW() WHERE id = $1`, strings.TrimSpace(slaveID), status)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *PostgresStore) CreateAPIToken(ctx context.Context, rec APITokenRecord) error {
+	const q = `
+INSERT INTO api_tokens (token_hash, name, role, scopes, created_by, expires_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, NOW());`
+	_, err := s.writeDB().ExecContext(ctx, q,
+		rec.TokenHash,
+		strings.TrimSpace(rec.Name),
+		strings.ToLower(strings.TrimSpace(rec.Role)),
+		strings.TrimSpace(rec.Scopes),
+		strings.TrimSpace(rec.CreatedBy),
+		rec.ExpiresAt,
+	)
+	return err
+}
+
+func (s *PostgresStore) LookupAPIToken(ctx context.Context, tokenHash string) (APITokenRecord, bool, error) {
+	const q = `
+UPDATE api_tokens
+SET last_used_at = NOW()
+WHERE token_hash = $1
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > NOW())
+RETURNING token_hash, name, role, scopes, created_by, expires_at, revoked_at, last_used_at, created_at;`
+	var rec APITokenRecord
+	err := s.writeDB().QueryRowContext(ctx, q, tokenHash).Scan(
+		&rec.TokenHash, &rec.Name, &rec.Role, &rec.Scopes, &rec.CreatedBy,
+		&rec.ExpiresAt, &rec.RevokedAt, &rec.LastUsedAt, &rec.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return APITokenRecord{}, false, nil
+		}
+		return APITokenRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (s *PostgresStore) ListAPITokens(ctx context.Context) ([]APITokenRecord, error) {
+	const q = `
+SELECT name, role, scopes, created_by, expires_at, revoked_at, last_used_at, created_at
+FROM api_tokens
+ORDER BY created_at DESC, name ASC;`
+	rows, err := s.writeDB().QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []APITokenRecord
+	for rows.Next() {
+		var rec APITokenRecord
+		if err := rows.Scan(
+			&rec.Name, &rec.Role, &rec.Scopes, &rec.CreatedBy,
+			&rec.ExpiresAt, &rec.RevokedAt, &rec.LastUsedAt, &rec.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) RevokeAPIToken(ctx context.Context, name string) (bool, error) {
+	res, err := s.writeDB().ExecContext(ctx, `UPDATE api_tokens SET revoked_at = NOW() WHERE name = $1 AND revoked_at IS NULL`, strings.TrimSpace(name))
 	if err != nil {
 		return false, err
 	}
