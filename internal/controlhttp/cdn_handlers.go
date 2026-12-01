@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Mehmet8-Dev/Lambda/internal/netguard"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
@@ -73,6 +74,15 @@ func (s *Server) handleUpsertOrigin(w http.ResponseWriter, r *http.Request) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "origin_url must be a valid http or https URL"})
 		return
+	}
+	if s.blockPrivateOrigins {
+		vCtx, vCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		vErr := netguard.ValidatePublicOriginURL(vCtx, req.OriginURL)
+		vCancel()
+		if vErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": vErr.Error()})
+			return
+		}
 	}
 	if req.DefaultTTLSeconds <= 0 {
 		req.DefaultTTLSeconds = 60

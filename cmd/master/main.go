@@ -45,6 +45,7 @@ func main() {
 	payloadKeyHex := flag.String("payload-key-hex", "", "optional 64-hex-character ChaCha20-Poly1305 payload key")
 	payloadKeyFile := flag.String("payload-key-file", "", "file containing optional 64-hex-character payload key (preferred over command-line key)")
 	controlTokenFile := flag.String("control-token-file", "", "required file containing bearer token for control API")
+	blockPrivateOrigins := flag.Bool("block-private-origins", false, "reject OriginURL targets resolving to private, loopback, or metadata IPs")
 	logFormat := flag.String("log-format", "text", "log format: text or json")
 	flag.Parse()
 	telemetry.ConfigureLogger(*logFormat)
@@ -151,7 +152,10 @@ func main() {
 	exporter := metrics.NewExporter(store).WithBroker(broker)
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", exporter)
-	control := controlhttp.NewServer(store, policy).WithBearerToken(controlToken).WithBroadcaster(clusterBus)
+	control := controlhttp.NewServer(store, policy).
+		WithBearerToken(controlToken).
+		WithBroadcaster(clusterBus).
+		WithBlockPrivateOrigins(*blockPrivateOrigins)
 	control.RegisterRoutes(mux)
 
 	var (

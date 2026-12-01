@@ -424,3 +424,46 @@ func TestFollowerBroadcasterPurgeAndSecurityBans(t *testing.T) {
 		t.Fatalf("expected persisted config, code=%d body=%s", cfgGetRec.Code, cfgGetRec.Body.String())
 	}
 }
+
+func TestOriginSSRFAndCustomWAFValidation(t *testing.T) {
+	store := &mockStore{}
+	policy := authorization.NewPolicy(protocol.ActionOriginSync)
+	mux := http.NewServeMux()
+	NewServer(store, policy).
+		WithBearerToken("test-token").
+		WithBlockPrivateOrigins(true).
+		RegisterRoutes(mux)
+
+	for _, badOrigin := range []string{
+		"http://127.0.0.1:9000",
+		"http://169.254.169.254/latest/meta-data",
+		"https://10.20.30.40/api",
+		"http://localhost:8080",
+	} {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/origins", bytes.NewBufferString(`{"host":"ssrf.example.com","origin_url":"`+badOrigin+`"}`))
+		authorize(req)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 SSRF rejection for %s, got %d (%s)", badOrigin, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Invalid custom WAF regex rejected with 400.
+	badRegexReq := httptest.NewRequest(http.MethodPut, "/api/v1/origins", bytes.NewBufferString(`{"host":"pub.example.com","origin_url":"https://93.184.216.34","custom_waf_rules":[{"id":"bad","pattern":"([unclosed"}]}`))
+	authorize(badRegexReq)
+	badRegexRec := httptest.NewRecorder()
+	mux.ServeHTTP(badRegexRec, badRegexReq)
+	if badRegexRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid custom_waf_rules regex, got %d (%s)", badRegexRec.Code, badRegexRec.Body.String())
+	}
+
+	// Public IP + valid custom WAF rule accepted.
+	okReq := httptest.NewRequest(http.MethodPut, "/api/v1/origins", bytes.NewBufferString(`{"host":"pub.example.com","origin_url":"https://93.184.216.34","waf_score_threshold":7,"custom_waf_rules":[{"id":"custom-block","pattern":"evil-token","score":4}]}`))
+	authorize(okReq)
+	okRec := httptest.NewRecorder()
+	mux.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on public origin, got %d (%s)", okRec.Code, okRec.Body.String())
+	}
+}

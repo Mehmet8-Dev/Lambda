@@ -25,11 +25,17 @@ type ClusterBroadcaster interface {
 }
 
 type Server struct {
-	store       storage.Store
-	policy      *authorization.Policy
-	scheduler   atomic.Pointer[scheduler.Scheduler]
-	broadcaster ClusterBroadcaster
-	bearerToken string
+	store               storage.Store
+	policy              *authorization.Policy
+	scheduler           atomic.Pointer[scheduler.Scheduler]
+	broadcaster         ClusterBroadcaster
+	bearerToken         string
+	blockPrivateOrigins bool
+}
+
+func (s *Server) WithBlockPrivateOrigins(block bool) *Server {
+	s.blockPrivateOrigins = block
+	return s
 }
 
 func (s *Server) WithBearerToken(token string) *Server {
