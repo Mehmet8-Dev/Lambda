@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -45,6 +46,10 @@ func main() {
 	payloadKeyHex := flag.String("payload-key-hex", "", "optional 64-hex-character ChaCha20-Poly1305 payload key")
 	payloadKeyFile := flag.String("payload-key-file", "", "file containing optional 64-hex-character payload key (preferred over command-line key)")
 	controlTokenFile := flag.String("control-token-file", "", "required file containing bearer token for control API")
+	controlTLS := flag.Bool("control-tls", false, "enable HTTPS on Control/Metrics HTTP server")
+	controlMTLS := flag.Bool("control-mtls", false, "require mTLS client certificate on Control/Metrics HTTP server (implies -control-tls)")
+	controlCert := flag.String("control-cert", "", "TLS certificate for Control HTTP server (defaults to -cert)")
+	controlKey := flag.String("control-key", "", "TLS key for Control HTTP server (defaults to -key)")
 	blockPrivateOrigins := flag.Bool("block-private-origins", false, "reject OriginURL targets resolving to private, loopback, or metadata IPs")
 	logFormat := flag.String("log-format", "text", "log format: text or json")
 	flag.Parse()
@@ -222,11 +227,31 @@ func main() {
 			}
 		}
 	}()
-	metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	cCert, cKey := resolveControlCertKey(*controlCert, *controlKey, *cert, *key)
+	controlTLSCfg, err := buildControlServerTLSConfig(cCert, cKey, *ca, *controlTLS, *controlMTLS)
+	if err != nil {
+		log.Fatalf("control tls config: %v", err)
+	}
+	metricsSrv := &http.Server{
+		Addr:              *metricsAddr,
+		Handler:           mux,
+		TLSConfig:         controlTLSCfg,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
-		log.Printf("[master] metrics listening on %s/metrics", *metricsAddr)
-		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("[master] metrics server error: %v", err)
+		var serveErr error
+		if controlTLSCfg != nil {
+			log.Printf("[master] control/metrics TLS listening on https://%s/metrics (mtls=%v)", *metricsAddr, *controlMTLS)
+			serveErr = metricsSrv.ListenAndServeTLS("", "")
+		} else {
+			log.Printf("[master] metrics listening on %s/metrics", *metricsAddr)
+			serveErr = metricsSrv.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Printf("[master] metrics server error: %v", serveErr)
 		}
 	}()
 
@@ -373,4 +398,21 @@ func main() {
 	case <-time.After(5 * time.Second):
 		grpcServer.Stop()
 	}
+}
+
+func resolveControlCertKey(controlCert, controlKey, defaultCert, defaultKey string) (string, string) {
+	if controlCert == "" {
+		controlCert = defaultCert
+	}
+	if controlKey == "" {
+		controlKey = defaultKey
+	}
+	return controlCert, controlKey
+}
+
+func buildControlServerTLSConfig(certFile, keyFile, caFile string, enableTLS, requireMTLS bool) (*tls.Config, error) {
+	if !enableTLS && !requireMTLS {
+		return nil, nil
+	}
+	return authentication.LoadEdgeServerTLSConfig(certFile, keyFile, caFile, requireMTLS)
 }
