@@ -8,11 +8,13 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
 
-// CDNStore extends Store with origin policy management and edge CDN telemetry.
+// CDNStore extends Store with origin policy management, security bans, and edge CDN telemetry.
 type CDNStore interface {
 	UpsertOrigin(ctx context.Context, rule protocol.OriginRule) error
 	DeleteOrigin(ctx context.Context, host string) (bool, error)
 	ListOrigins(ctx context.Context) ([]protocol.OriginRule, error)
+	ReplaceSecurityBans(ctx context.Context, blockedIPs []string) error
+	ListSecurityBans(ctx context.Context) ([]string, error)
 	UpsertEdgePeer(ctx context.Context, slaveID, addr, capabilities, region, httpAddr, quicAddr, p2pAddr string) error
 	UpdateEdgeTelemetry(ctx context.Context, slaveID string, telemetry protocol.EdgeTelemetry) error
 	ListEdges(ctx context.Context) ([]protocol.EdgeNodeInfo, error)
@@ -135,6 +137,49 @@ ORDER BY host ASC;`
 			}
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ReplaceSecurityBans(ctx context.Context, blockedIPs []string) error {
+	tx, err := s.writeDB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM security_bans`); err != nil {
+		return err
+	}
+	for _, raw := range blockedIPs {
+		cidr := strings.TrimSpace(raw)
+		if cidr == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO security_bans (cidr, updated_at) VALUES ($1, NOW()) ON CONFLICT (cidr) DO UPDATE SET updated_at = NOW()`,
+			cidr,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *PostgresStore) ListSecurityBans(ctx context.Context) ([]string, error) {
+	rows, err := s.writeDB().QueryContext(ctx, `SELECT cidr FROM security_bans ORDER BY cidr ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var cidr string
+		if err := rows.Scan(&cidr); err != nil {
+			return nil, err
+		}
+		out = append(out, cidr)
 	}
 	return out, rows.Err()
 }

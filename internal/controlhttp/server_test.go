@@ -19,11 +19,12 @@ import (
 )
 
 type mockStore struct {
-	slaves  []storage.SlaveRecord
-	tasks   map[string]storage.TaskDetail
-	origins map[string]protocol.OriginRule
-	edges   []protocol.EdgeNodeInfo
-	pgErr   error
+	slaves     []storage.SlaveRecord
+	tasks      map[string]storage.TaskDetail
+	origins    map[string]protocol.OriginRule
+	edges      []protocol.EdgeNodeInfo
+	bannedIPs  []string
+	pgErr      error
 }
 
 func (m *mockStore) Migrate(context.Context) error                     { return nil }
@@ -111,6 +112,15 @@ func (m *mockStore) UpdateEdgeTelemetry(context.Context, string, protocol.EdgeTe
 
 func (m *mockStore) ListEdges(context.Context) ([]protocol.EdgeNodeInfo, error) {
 	return m.edges, nil
+}
+
+func (m *mockStore) ReplaceSecurityBans(_ context.Context, ips []string) error {
+	m.bannedIPs = append([]string(nil), ips...)
+	return nil
+}
+
+func (m *mockStore) ListSecurityBans(context.Context) ([]string, error) {
+	return append([]string(nil), m.bannedIPs...), nil
 }
 
 func newTestMux(store storage.Store) *http.ServeMux {

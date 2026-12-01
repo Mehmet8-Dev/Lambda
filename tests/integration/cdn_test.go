@@ -45,6 +45,7 @@ type memoryCDNStore struct {
 	peers   map[string]storage.PeerRecord
 	tels    map[string]protocol.EdgeTelemetry
 	origins map[string]protocol.OriginRule
+	bans    []string
 }
 
 func newMemoryCDNStore() *memoryCDNStore {
@@ -196,6 +197,19 @@ func (m *memoryCDNStore) ListEdges(context.Context) ([]protocol.EdgeNodeInfo, er
 		})
 	}
 	return out, nil
+}
+
+func (m *memoryCDNStore) ReplaceSecurityBans(_ context.Context, ips []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.bans = append([]string(nil), ips...)
+	return nil
+}
+
+func (m *memoryCDNStore) ListSecurityBans(context.Context) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.bans...), nil
 }
 
 func genCDNBundleCerts(t *testing.T, edgeIDs ...string) (*x509.CertPool, *tls.Config, map[string]*tls.Config, map[string]*tls.Config) {

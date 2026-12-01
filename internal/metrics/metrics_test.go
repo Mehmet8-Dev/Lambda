@@ -31,6 +31,8 @@ func (c *cdnMockStore) UpdateEdgeTelemetry(context.Context, string, protocol.Edg
 func (c *cdnMockStore) ListEdges(context.Context) ([]protocol.EdgeNodeInfo, error) {
 	return c.edges, nil
 }
+func (c *cdnMockStore) ReplaceSecurityBans(context.Context, []string) error { return nil }
+func (c *cdnMockStore) ListSecurityBans(context.Context) ([]string, error)  { return nil, nil }
 
 func TestExporterServeHTTP(t *testing.T) {
 	exp := NewExporter(&cdnMockStore{

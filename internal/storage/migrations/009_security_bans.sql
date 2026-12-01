@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS security_bans (
+	cidr TEXT PRIMARY KEY,
+	reason TEXT NOT NULL DEFAULT '',
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
