@@ -2,16 +2,17 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    command: ["postgres", "-p", "5099"]
     environment:
       POSTGRES_USER: lambda
       POSTGRES_PASSWORD: ${LAMBDA_DB_PASSWORD:-change-me-in-prod}
       POSTGRES_DB: lambda
     ports:
-      - "127.0.0.1:5199:5432"
+      - "127.0.0.1:5099:5099"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U lambda -d lambda"]
+      test: ["CMD-SHELL", "pg_isready -U lambda -d lambda -p 5099"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -31,14 +32,20 @@ services:
       - -cert=/run/secrets/master.crt
       - -key=/run/secrets/master.key
       - -ca=/run/secrets/ca.crt
-      - -db-primary=postgres://lambda:${LAMBDA_DB_PASSWORD:-change-me-in-prod}@postgres:5432/lambda?sslmode=disable
+      - -db-primary=postgres://lambda:${LAMBDA_DB_PASSWORD:-change-me-in-prod}@postgres:5099/lambda?sslmode=disable
       - -control-token-file=/run/secrets/control-token
       - -payload-key-file=/run/secrets/payload-key
+      - -log-format=json
     ports:
       - "8443:8443"
       - "127.0.0.1:9090:9090"
     volumes:
       - ./secrets:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/healthz >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   edge:
     build:
@@ -46,8 +53,11 @@ services:
       dockerfile: deploy/Dockerfile
     entrypoint: ["/usr/local/bin/lambda-edge"]
     restart: unless-stopped
+    cap_add:
+      - NET_BIND_SERVICE
     depends_on:
-      - master
+      master:
+        condition: service_healthy
     command:
       - -master=master:8443
       - -id=${EDGE_ID:-edge-01}
@@ -59,6 +69,7 @@ services:
       - -edge-addr=:443
       - -edge-quic-addr=:443
       - -edge-p2p-addr=:9443
+      - -edge-metrics-addr=0.0.0.0:9100
       - -advertise-edge-addr=${PUBLIC_EDGE_ADDR:-127.0.0.1:443}
       - -advertise-quic-addr=${PUBLIC_EDGE_ADDR:-127.0.0.1:443}
       - -advertise-p2p-addr=${PUBLIC_P2P_ADDR:-127.0.0.1:9443}
@@ -66,14 +77,22 @@ services:
       - -cache-mem-mb=256
       - -cache-disk-mb=4096
       - -rate-limit-rps=200
+      - -trusted-proxies=${TRUSTED_PROXIES:-}
       - -waf=true
+      - -log-format=json
     ports:
       - "443:443/tcp"
       - "443:443/udp"
       - "9443:9443/tcp"
+      - "127.0.0.1:9100:9100"
     volumes:
       - ./secrets:/run/secrets:ro
       - edgecache:/var/cache/lambda
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9100/healthz >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   router:
     build:
@@ -81,8 +100,11 @@ services:
       dockerfile: deploy/Dockerfile
     entrypoint: ["/usr/local/bin/lambda-router"]
     restart: unless-stopped
+    cap_add:
+      - NET_BIND_SERVICE
     depends_on:
-      - master
+      master:
+        condition: service_healthy
     command:
       - -control=http://master:9090
       - -control-token-file=/run/secrets/control-token
@@ -91,11 +113,17 @@ services:
       - -dns-addr=:1053
       - -domain=${CDN_DOMAIN:-cdn.example.com}
       - -ca=/run/secrets/ca.crt
+      - -log-format=json
     ports:
       - "8080:8080/tcp"
       - "1053:1053/udp"
     volumes:
       - ./secrets:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/_lambda/health >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   pgdata:
