@@ -55,6 +55,9 @@ func (m *mockStore) QueryPGStats(context.Context) (int, int64, error) {
 	return 1, 0, m.pgErr
 }
 func (m *mockStore) CreateTask(_ context.Context, id, slaveID, action string, payload []byte) error {
+	if slaveID == "missing-slave" {
+		return storage.ErrSlaveNotFound
+	}
 	if m.tasks == nil {
 		m.tasks = make(map[string]storage.TaskDetail)
 	}
@@ -221,6 +224,15 @@ func TestCreateAndGetTask(t *testing.T) {
 		t.Fatalf("expected 400, got %d", rec.Code)
 	}
 
+	// Unknown slave returns 404 instead of 500
+	missReq := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"slave_id":"missing-slave","action":"sys_info"}`))
+	authorize(missReq)
+	missRec := httptest.NewRecorder()
+	mux.ServeHTTP(missRec, missReq)
+	if missRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown slave, got %d", missRec.Code)
+	}
+
 	// Valid task
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"slave_id":"slave-01","action":"sys_info"}`))
 	authorize(req)
@@ -285,6 +297,15 @@ func TestCDNOriginPurgeAndEdges(t *testing.T) {
 	sched := scheduler.NewScheduler(broker, policy, 16, 1)
 	mux := http.NewServeMux()
 	NewServer(store, policy).WithBearerToken("test-token").WithScheduler(sched).RegisterRoutes(mux)
+
+	// Invalid waf_mode rejected with 400
+	badWAF := httptest.NewRequest(http.MethodPut, "/api/v1/origins", bytes.NewBufferString(`{"host":"bad.example.local","origin_url":"http://127.0.0.1:9000","waf_mode":"invalid"}`))
+	authorize(badWAF)
+	badWAFRec := httptest.NewRecorder()
+	mux.ServeHTTP(badWAFRec, badWAF)
+	if badWAFRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid waf_mode, got %d", badWAFRec.Code)
+	}
 
 	// Upsert origin
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/origins", bytes.NewBufferString(`{"host":"cdn.example.local","origin_url":"http://127.0.0.1:9000","default_ttl_seconds":120}`))

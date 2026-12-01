@@ -48,8 +48,14 @@ func (s *Server) handleUpsertOrigin(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Host = strings.ToLower(strings.TrimSpace(req.Host))
 	req.OriginURL = strings.TrimSpace(req.OriginURL)
-	if req.Host == "" || req.OriginURL == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host and origin_url are required"})
+	if req.Host == "" || strings.ContainsAny(req.Host, "/ \t\r\n") || req.OriginURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid host and origin_url are required"})
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(req.WAFMode)) {
+	case "", "off", "on", "detect":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "waf_mode must be empty, off, detect, or on"})
 		return
 	}
 	u, err := url.Parse(req.OriginURL)

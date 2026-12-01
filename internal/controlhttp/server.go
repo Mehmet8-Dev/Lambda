@@ -174,6 +174,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if err := s.store.CreateTask(ctx, taskID, req.SlaveID, req.Action, req.Payload); err != nil {
+		if errors.Is(err, storage.ErrSlaveNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

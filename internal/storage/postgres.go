@@ -3,14 +3,18 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
+
+var ErrSlaveNotFound = errors.New("slave not found")
 
 const DefaultPostgresDSN = "postgres://localhost:5099/lambda?sslmode=disable"
 
@@ -300,8 +304,14 @@ func (s *PostgresStore) CreateTask(ctx context.Context, id, slaveID, action stri
 	const q = `
 	INSERT INTO tasks (id, slave_id, action, payload, status)
 	VALUES ($1, $2, $3, $4, 'pending');`
-	_, err := s.writeDB().ExecContext(ctx, q, id, slaveID, action, payload)
-	return err
+	if _, err := s.writeDB().ExecContext(ctx, q, id, slaveID, action, payload); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return fmt.Errorf("%w: %s", ErrSlaveNotFound, slaveID)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *PostgresStore) GetTask(ctx context.Context, id string) (TaskDetail, error) {
