@@ -27,6 +27,7 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/internal/cache"
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
 	"github.com/Mehmet8-Dev/Lambda/internal/controlhttp"
+	"github.com/Mehmet8-Dev/Lambda/internal/edge"
 	"github.com/Mehmet8-Dev/Lambda/internal/proxy"
 	"github.com/Mehmet8-Dev/Lambda/internal/routing"
 	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
@@ -516,5 +517,151 @@ func TestEndToEndCDNControlPlane3EdgesOriginAndRouter(t *testing.T) {
 	r3.Body.Close()
 	if string(b3) != "v2:/hello.txt" {
 		t.Fatalf("expected v2 after purge, got %q", string(b3))
+	}
+}
+
+func (m *memoryCDNStore) UpsertConfig(context.Context, string, string) error { return nil }
+func (m *memoryCDNStore) GetConfig(context.Context, string) (string, bool, error) {
+	return "", false, nil
+}
+
+func TestEndToEndPersistentBansConfigSyncAndLateJoinEdge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		_, _ = fmt.Fprintf(w, "ok:%s", r.URL.Path)
+	}))
+	defer origin.Close()
+
+	pool, masterTLS, edgeSrvTLS, edgeCliTLS := genCDNBundleCerts(t, "edge-1", "edge-2")
+	store := newMemoryCDNStore()
+	broker := connection.NewBroker()
+	policy := authorization.NewPolicy(
+		protocol.ActionOriginSync, protocol.ActionPurgeCache,
+		protocol.ActionSecuritySync, protocol.ActionConfigSync,
+	)
+	sched := scheduler.NewScheduler(broker, policy, 64, 2)
+	sched.Start(ctx)
+	defer sched.Stop()
+
+	grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(masterTLS)))
+	transport.RegisterControlService(grpcSrv, &transport.MasterStreamHandler{
+		Broker:      broker,
+		ShutdownCtx: ctx,
+		OnRecv: func(slaveID, peerAddr string, env protocol.Envelope) {
+			if env.Type == protocol.TypeRegister {
+				_ = store.UpsertSlave(ctx, slaveID, "online")
+				_ = store.UpsertEdgePeer(ctx, slaveID, peerAddr, "", "eu", env.Headers["edge_http_addr"], "", "")
+				if origins, _ := store.ListOrigins(ctx); len(origins) > 0 {
+					raw, _ := json.Marshal(origins)
+					e := protocol.NewEnvelope(protocol.TypeTask, "master", "slave."+slaveID, raw)
+					e.Headers = map[string]string{"action": protocol.ActionOriginSync}
+					broker.Publish(*e)
+				}
+				if bans, _ := store.ListSecurityBans(ctx); len(bans) > 0 {
+					raw, _ := json.Marshal(protocol.SecuritySyncPayload{BlockedIPs: bans})
+					e := protocol.NewEnvelope(protocol.TypeTask, "master", "slave."+slaveID, raw)
+					e.Headers = map[string]string{"action": protocol.ActionSecuritySync}
+					broker.Publish(*e)
+				}
+			}
+		},
+	})
+	go func() { _ = grpcSrv.Serve(grpcLis) }()
+	defer grpcSrv.Stop()
+
+	ctrlMux := http.NewServeMux()
+	controlhttp.NewServer(store, policy).WithBearerToken("secret").WithScheduler(sched).RegisterRoutes(ctrlMux)
+	ctrlSrv := httptest.NewServer(ctrlMux)
+	defer ctrlSrv.Close()
+
+	startEdge := func(id string) *proxy.EdgeServer {
+		cs, err := cache.NewStore(cache.Config{MaxMemoryBytes: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pubTLS := edgeSrvTLS[id].Clone()
+		pubTLS.ClientAuth = tls.NoClientCert
+		eSrv := proxy.NewEdgeServer(proxy.EdgeConfig{
+			ID:       id,
+			HTTPAddr: "127.0.0.1:0",
+			EdgeTLS:  pubTLS,
+			Security: proxy.SecurityConfig{EnableWAF: true, TrustProxyHeaders: true, TrustedProxyCIDRs: []string{"127.0.0.1"}},
+		}, cs)
+		if err := eSrv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = eSrv.Shutdown(context.Background()) })
+
+		gTLS := edgeCliTLS[id].Clone()
+		gTLS.ServerName = "lambda-master"
+		conn, err := grpc.NewClient(grpcLis.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(gTLS)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		st, err := v1.NewControlServiceClient(conn).Stream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg := protocol.NewEnvelope(protocol.TypeRegister, id, "", nil)
+		reg.Headers = map[string]string{"edge_http_addr": eSrv.HTTPAddr()}
+		_ = st.Send(transport.ToProto(reg))
+
+		go func() {
+			for {
+				pb, err := st.Recv()
+				if err != nil {
+					return
+				}
+				env := transport.FromProto(pb)
+				if env.Type == protocol.TypeTask {
+					_ = edge.HandleAction(env.Headers["action"], env.Payload, eSrv)
+				}
+			}
+		}()
+		return eSrv
+	}
+
+	e1 := startEdge("edge-1")
+	time.Sleep(50 * time.Millisecond)
+
+	// Push origin + persistent IP ban + config_sync
+	reqO, _ := http.NewRequest(http.MethodPut, ctrlSrv.URL+"/api/v1/origins", bytes.NewBufferString(fmt.Sprintf(`{"host":"cdn.example.local","origin_url":%q}`, origin.URL)))
+	reqO.Header.Set("Authorization", "Bearer secret")
+	respO, _ := http.DefaultClient.Do(reqO)
+	respO.Body.Close()
+
+	reqB, _ := http.NewRequest(http.MethodPost, ctrlSrv.URL+"/api/v1/security/bans", bytes.NewBufferString(`{"blocked_ips":["203.0.113.55"]}`))
+	reqB.Header.Set("Authorization", "Bearer secret")
+	respB, _ := http.DefaultClient.Do(reqB)
+	respB.Body.Close()
+
+	time.Sleep(80 * time.Millisecond)
+
+	// Start late-joining edge-2 AFTER ban was created -> must inherit ban on REGISTER!
+	e2 := startEdge("edge-2")
+	time.Sleep(100 * time.Millisecond)
+
+	cli := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "cdn.example.local"}}}
+	for _, target := range []*proxy.EdgeServer{e1, e2} {
+		req, _ := http.NewRequest(http.MethodGet, "https://"+target.HTTPAddr()+"/hello", nil)
+		req.Host = "cdn.example.local"
+		req.Header.Set("X-Forwarded-For", "203.0.113.55")
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for banned XFF IP on %s, got %d", target.HTTPAddr(), resp.StatusCode)
+		}
 	}
 }
