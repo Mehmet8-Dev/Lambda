@@ -2,7 +2,10 @@ package authentication
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -26,5 +29,44 @@ func TestExtractSlaveIDNoPeer(t *testing.T) {
 	_, err := ExtractSlaveID(context.Background())
 	if !errors.Is(err, ErrNoPeerTLS) {
 		t.Fatalf("expected ErrNoPeerTLS, got %v", err)
+	}
+}
+
+func TestACMEManagerHostPolicyAndFallback(t *testing.T) {
+	fallback := &tls.Certificate{}
+	mgr, err := NewACMEManager(ACMEConfig{
+		Domains:  []string{"cdn.example.com"},
+		Email:    "ops@example.com",
+		CacheDir: t.TempDir(),
+		DynamicHostCheck: func(host string) bool {
+			return host == "dynamic.example.com"
+		},
+		FallbackCert: fallback,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.hostAllowed(context.Background(), "cdn.example.com"); err != nil {
+		t.Fatalf("expected static domain allowed: %v", err)
+	}
+	if err := mgr.hostAllowed(context.Background(), "dynamic.example.com"); err != nil {
+		t.Fatalf("expected dynamic domain allowed: %v", err)
+	}
+	if err := mgr.hostAllowed(context.Background(), "evil.example.com"); err == nil {
+		t.Fatal("expected unknown domain rejected")
+	}
+
+	got, err := mgr.GetCertificate(&tls.ClientHelloInfo{ServerName: ""})
+	if err != nil || got != fallback {
+		t.Fatalf("expected fallback cert for empty SNI, got %v err=%v", got, err)
+	}
+
+	// HTTP-01 handler redirects regular HTTP requests to HTTPS
+	req := httptest.NewRequest(http.MethodGet, "http://cdn.example.com/hello", nil)
+	rec := httptest.NewRecorder()
+	mgr.HTTPHandler(nil).ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 HTTPS redirect from ACME HTTP handler, got %d", rec.Code)
 	}
 }
