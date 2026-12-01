@@ -1,0 +1,72 @@
+package protocol
+
+import "time"
+
+// Built-in CDN control-plane actions sent inside Task envelopes.
+const (
+	ActionOriginSync   = "origin_sync"
+	ActionPurgeCache   = "purge_cache"
+	ActionConfigSync   = "config_sync"
+	ActionSecuritySync = "security_sync"
+)
+
+// OriginRule defines a host-based Origin backend and its caching/security policy.
+type OriginRule struct {
+	Host                        string    `json:"host"`
+	OriginURL                   string    `json:"origin_url"`
+	DefaultTTLSeconds           int       `json:"default_ttl_seconds"`
+	MaxObjectBytes              int64     `json:"max_object_bytes"`
+	CacheableMethods            []string  `json:"cacheable_methods,omitempty"`
+	StaleWhileRevalidateSeconds int       `json:"stale_while_revalidate_seconds,omitempty"`
+	IgnoreQueryParams           []string  `json:"ignore_query_params,omitempty"`
+	VaryHeaders                 []string  `json:"vary_headers,omitempty"`
+	BypassCookies               []string  `json:"bypass_cookies,omitempty"`
+	BypassPathPrefixes          []string  `json:"bypass_path_prefixes,omitempty"`
+	StripResponseCookies        bool      `json:"strip_response_cookies,omitempty"`
+	ClusterRateLimitRPS         float64   `json:"cluster_rate_limit_rps,omitempty"`
+	RateLimitBurst              int       `json:"rate_limit_burst,omitempty"`
+	WAFMode                     string    `json:"waf_mode,omitempty"`
+	DisabledWAFRules            []string  `json:"disabled_waf_rules,omitempty"`
+	WAFInspectBody              bool      `json:"waf_inspect_body,omitempty"`
+	UpdatedAt                   time.Time `json:"updated_at,omitempty"`
+}
+
+// SecuritySyncPayload distributes dynamic cluster-wide IP/CIDR bans to Edge nodes.
+type SecuritySyncPayload struct {
+	BlockedIPs []string `json:"blocked_ips"`
+}
+
+// PurgeRequest instructs edge nodes to invalidate exact keys or path prefixes.
+type PurgeRequest struct {
+	Host string `json:"host"`
+	Mode string `json:"mode"` // "exact" or "prefix"
+	Path string `json:"path"`
+}
+
+// EdgeTelemetry carries live edge data-plane stats inside heartbeat envelopes.
+type EdgeTelemetry struct {
+	Region       string `json:"region,omitempty"`
+	HTTPAddr     string `json:"http_addr,omitempty"`
+	QUICAddr     string `json:"quic_addr,omitempty"`
+	P2PAddr      string `json:"p2p_addr,omitempty"`
+	CacheHits    uint64 `json:"cache_hits"`
+	CacheMisses  uint64 `json:"cache_misses"`
+	PeerHits     uint64 `json:"peer_hits"`
+	RateLimited  uint64 `json:"rate_limited"`
+	WAFBlocked   uint64 `json:"waf_blocked"`
+	BytesServed  uint64 `json:"bytes_served"`
+	OriginBytes  uint64 `json:"origin_bytes"`
+	ActiveConns  int64  `json:"active_conns"`
+	CacheObjects int64  `json:"cache_objects"`
+	CacheBytes   int64  `json:"cache_bytes"`
+}
+
+// EdgeNodeInfo combines membership and live CDN telemetry for control/routing APIs.
+type EdgeNodeInfo struct {
+	ID           string        `json:"id"`
+	Status       string        `json:"status"`
+	PeerAddr     string        `json:"peer_addr,omitempty"`
+	Capabilities string        `json:"capabilities,omitempty"`
+	LastSeen     time.Time     `json:"last_seen"`
+	Telemetry    EdgeTelemetry `json:"telemetry"`
+}
