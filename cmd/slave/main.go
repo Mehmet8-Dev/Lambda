@@ -2,27 +2,17 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"encoding/json"
 	"flag"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
-	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	v1 "github.com/Mehmet8-Dev/Lambda/api/control/v1"
-	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
-	codec "github.com/Mehmet8-Dev/Lambda/internal/protocol"
-	"github.com/Mehmet8-Dev/Lambda/internal/storage"
+	"github.com/Mehmet8-Dev/Lambda/internal/edge"
+	"github.com/Mehmet8-Dev/Lambda/internal/proxy"
 	"github.com/Mehmet8-Dev/Lambda/internal/transport"
-	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 )
 
 func main() {
@@ -37,12 +27,35 @@ func main() {
 	dnsResolver := flag.String("dns-resolver", "", "custom DNS resolver address (for example 1.1.1.1:53)")
 	dnsStatic := flag.String("dns-static", "", "comma-separated static mappings: host=IP,host2=IP")
 	subscriptions := flag.String("subscribe", "", "comma-separated additional broker topics to subscribe to")
+
+	edgeAddr := flag.String("edge-addr", "", "optional Edge HTTP/1.1+HTTP/2 listen address (e.g. :8444)")
+	edgeQUICAddr := flag.String("edge-quic-addr", "", "optional Edge HTTP/3 UDP listen address (defaults to -edge-addr)")
+	edgeP2PAddr := flag.String("edge-p2p-addr", "", "optional Edge internal mTLS P2P cache listen address (e.g. :9443)")
+	advertiseEdgeAddr := flag.String("advertise-edge-addr", "", "optional public host:port advertised to Control Plane and Router")
+	advertiseQUICAddr := flag.String("advertise-quic-addr", "", "optional public host:port advertised for HTTP/3")
+	advertiseP2PAddr := flag.String("advertise-p2p-addr", "", "optional public host:port advertised for P2P cache mesh")
+	edgeHTTP3 := flag.Bool("edge-http3", true, "enable HTTP/3 (QUIC) when -edge-addr and TLS are enabled")
+	edgeTLS := flag.Bool("edge-tls", true, "enable TLS on Edge HTTP server")
+	edgeCert := flag.String("edge-cert", "", "optional TLS certificate for Edge server (defaults to -cert)")
+	edgeKey := flag.String("edge-key", "", "optional TLS key for Edge server (defaults to -key)")
+	acmeDomains := flag.String("acme-domains", "", "comma-separated domains for Let's Encrypt ACME TLS")
+	acmeEmail := flag.String("acme-email", "", "contact email for Let's Encrypt ACME registration")
+	acmeCacheDir := flag.String("acme-cache-dir", "certs/acme-cache", "directory to persist ACME certificates")
+	acmeHTTPAddr := flag.String("acme-http-addr", "", "optional HTTP-01 challenge listen address (e.g. :80)")
+	region := flag.String("region", "default", "edge geographic region (e.g. tr, de, nl)")
+	cacheDir := flag.String("cache-dir", "", "optional disk cache directory")
+	cacheMemMB := flag.Int64("cache-mem-mb", 64, "RAM cache budget in MiB")
+	cacheMemObjMB := flag.Int64("cache-mem-object-mb", 1, "max object size cached in RAM before disk streaming (MiB)")
+	cacheDiskMB := flag.Int64("cache-disk-mb", 512, "disk cache budget in MiB")
+	maxObjectMB := flag.Int64("max-object-mb", 4096, "max fetchable/cacheable object size in MiB")
+	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "per-IP request rate limit (0 disables rate limiting)")
+	rateLimitBurst := flag.Int("rate-limit-burst", 0, "per-IP rate limit burst capacity")
+	blockedIPs := flag.String("blocked-ips", "", "comma-separated blocked client IPs or CIDRs")
+	blockedUAs := flag.String("blocked-user-agents", "", "comma-separated blocked User-Agent substrings")
+	trustProxyHeaders := flag.Bool("trust-proxy-headers", false, "trust X-Forwarded-For / X-Real-IP for rate limiting")
+	enableWAF := flag.Bool("waf", true, "enable lightweight Edge WAF rules when -edge-addr is active")
 	flag.Parse()
 
-	tlsCfg, err := authentication.LoadSlaveTLSConfig(*cert, *key, *ca, *serverName)
-	if err != nil {
-		log.Fatalf("tls config: %v", err)
-	}
 	if *payloadKeyFile != "" {
 		if *payloadKeyHex != "" {
 			log.Fatal("use only one of payload-key-file and payload-key-hex")
@@ -53,210 +66,57 @@ func main() {
 		}
 		*payloadKeyHex = strings.TrimSpace(string(raw))
 	}
-	payloadCodec, err := codec.NewPayloadCodecFromHex(*payloadKeyHex)
-	if err != nil {
-		log.Fatalf("payload codec: %v", err)
-	}
 	staticMap, err := transport.ParseStaticMap(*dnsStatic)
 	if err != nil {
 		log.Fatalf("dns static map: %v", err)
 	}
-	dnsCfg := transport.DNSConfig{ResolverAddr: *dnsResolver, Timeout: 3 * time.Second, StaticMap: staticMap}
-	topics := splitTopics(*subscriptions)
+
+	rt, err := edge.NewRuntime(edge.Config{
+		MasterAddr:          *target,
+		SlaveID:             *slaveID,
+		Region:              *region,
+		CertFile:            *cert,
+		KeyFile:             *key,
+		CAFile:              *ca,
+		ServerName:          *serverName,
+		PayloadKeyHex:       *payloadKeyHex,
+		DNSConfig:           transport.DNSConfig{ResolverAddr: *dnsResolver, Timeout: 3 * time.Second, StaticMap: staticMap},
+		Subscriptions:       edge.SplitCSV(*subscriptions),
+		EdgeHTTPAddr:        *edgeAddr,
+		EdgeQUICAddr:        *edgeQUICAddr,
+		EdgeP2PAddr:         *edgeP2PAddr,
+		AdvertiseHTTPAddr:   *advertiseEdgeAddr,
+		AdvertiseQUICAddr:   *advertiseQUICAddr,
+		AdvertiseP2PAddr:    *advertiseP2PAddr,
+		EnableHTTP3:         *edgeHTTP3,
+		EnableEdgeTLS:       *edgeTLS,
+		EdgeCertFile:        *edgeCert,
+		EdgeKeyFile:         *edgeKey,
+		ACMEDomains:         edge.SplitCSV(*acmeDomains),
+		ACMEEmail:           *acmeEmail,
+		ACMECacheDir:        *acmeCacheDir,
+		ACMEHTTPAddr:        *acmeHTTPAddr,
+		CacheDir:            *cacheDir,
+		CacheMemBytes:       (*cacheMemMB) << 20,
+		CacheMemObjectBytes: (*cacheMemObjMB) << 20,
+		CacheDiskBytes:      (*cacheDiskMB) << 20,
+		MaxFetchBytes:       (*maxObjectMB) << 20,
+		Security: proxy.SecurityConfig{
+			RateLimitRPS:      *rateLimitRPS,
+			RateLimitBurst:    *rateLimitBurst,
+			BlockedIPs:        edge.SplitCSV(*blockedIPs),
+			BlockedUserAgents: edge.SplitCSV(*blockedUAs),
+			TrustProxyHeaders: *trustProxyHeaders,
+			EnableWAF:         *enableWAF,
+		},
+	})
+	if err != nil {
+		log.Fatalf("runtime init: %v", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	backoff := authentication.NewBackoff(500*time.Millisecond, 30*time.Second)
-
-	for ctx.Err() == nil {
-		if err := runSession(ctx, *target, *slaveID, tlsCfg, payloadCodec, dnsCfg, topics, backoff); err != nil {
-			log.Printf("[slave] session ended: %v", err)
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		if err := backoff.Wait(ctx); err != nil {
-			break
-		}
-	}
-}
-
-func runSession(ctx context.Context, target, slaveID string, tlsCfg *tls.Config, payloadCodec *codec.PayloadCodec, dnsCfg transport.DNSConfig, topics []string, backoff *authentication.Backoff) error {
-	conn, err := grpc.NewClient(
-		target,
-		grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
-		grpc.WithContextDialer(transport.NewDialContext(dnsCfg)),
-	)
-	if err != nil {
-		return fmt.Errorf("dial: %w", err)
-	}
-	defer conn.Close()
-
-	sessCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	client := v1.NewControlServiceClient(conn)
-	stream, err := client.Stream(sessCtx)
-	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
-	}
-
-	outCh := make(chan protocol.Envelope, 64)
-	errCh := make(chan error, 1)
-
-	// Single writer goroutine: gRPC-Go does not allow concurrent Send calls.
-	go func() {
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case env := <-outCh:
-				if payloadCodec != nil && payloadCodec.Enabled && env.Type != protocol.TypeRegister && len(env.Payload) > 0 {
-					aad := []byte(env.SenderID + ":" + string(env.Type))
-					payload, err := payloadCodec.Encrypt(env.Payload, aad)
-					if err != nil {
-						errCh <- fmt.Errorf("encrypt payload: %w", err)
-						return
-					}
-					env.Payload = payload
-				}
-				if err := stream.Send(transport.ToProto(&env)); err != nil {
-					errCh <- err
-					return
-				}
-			}
-		}
-	}()
-
-	// 1. Register with capabilities
-	reg := protocol.NewEnvelope(protocol.TypeRegister, slaveID, "", nil)
-	reg.Headers = map[string]string{"capabilities": "ping,health_check,sys_info"}
-	outCh <- *reg
-	for _, topic := range topics {
-		outCh <- *protocol.NewEnvelope(protocol.TypeSubscribe, slaveID, topic, nil)
-	}
-	backoff.Reset()
-
-	// 2. Heartbeat producer
-	go func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case <-ticker.C:
-				select {
-				case outCh <- *protocol.NewEnvelope(protocol.TypeHearthbeat, slaveID, "", nil):
-				default:
-				}
-			}
-		}
-	}()
-
-	// 3. Receive Tasks & Peer Discovery ACKs
-	cache := newPeerCache()
-	for {
-		pbEnv, err := stream.Recv()
-		if err != nil {
-			return err
-		}
-		env := transport.FromProto(pbEnv)
-		if payloadCodec != nil && payloadCodec.Enabled && len(env.Payload) > 0 {
-			aad := []byte(env.SenderID + ":" + string(env.Type))
-			payload, err := payloadCodec.Decrypt(env.Payload, aad)
-			if err != nil {
-				return fmt.Errorf("decrypt payload: %w", err)
-			}
-			env.Payload = payload
-		}
-		switch env.Type {
-		case protocol.TypeAck:
-			if env.Headers["event"] == "peer_list" {
-				if err := cache.Replace(env.Payload); err != nil {
-					log.Printf("[slave] invalid peer list: %v", err)
-				} else {
-					log.Printf("[slave] peer cache updated: %d peers", cache.Len())
-				}
-			}
-		case protocol.TypeTask:
-			action := env.Headers["action"]
-			log.Printf("[slave] task received id=%s action=%s", env.ID, action)
-			ack := protocol.NewEnvelope(protocol.TypeAck, slaveID, "", nil)
-			ack.CorrID = env.ID
-			ack.Headers = map[string]string{"event": "task_received"}
-			select {
-			case outCh <- *ack:
-			case <-sessCtx.Done():
-				return sessCtx.Err()
-			}
-			resultPayload := handleAction(action)
-			res := protocol.NewEnvelope(protocol.TypeResult, slaveID, env.Topic, resultPayload)
-			res.CorrID = env.ID
-			select {
-			case outCh <- *res:
-			case <-sessCtx.Done():
-				return sessCtx.Err()
-			}
-		}
-		select {
-		case err := <-errCh:
-			return err
-		default:
-		}
-	}
-}
-
-type peerCache struct {
-	mu    sync.RWMutex
-	peers map[string]storage.PeerRecord
-}
-
-func newPeerCache() *peerCache { return &peerCache{peers: make(map[string]storage.PeerRecord)} }
-func (c *peerCache) Replace(raw []byte) error {
-	var peers []storage.PeerRecord
-	if err := json.Unmarshal(raw, &peers); err != nil {
-		return err
-	}
-	next := make(map[string]storage.PeerRecord, len(peers))
-	for _, peer := range peers {
-		next[peer.SlaveID] = peer
-	}
-	c.mu.Lock()
-	c.peers = next
-	c.mu.Unlock()
-	return nil
-}
-func (c *peerCache) Len() int { c.mu.RLock(); defer c.mu.RUnlock(); return len(c.peers) }
-func splitTopics(raw string) []string {
-	var out []string
-	for _, topic := range strings.Split(raw, ",") {
-		if topic = strings.TrimSpace(topic); topic != "" {
-			out = append(out, topic)
-		}
-	}
-	return out
-}
-
-func handleAction(action string) []byte {
-	switch action {
-	case "ping":
-		return []byte("pong")
-	case "health_check":
-		return []byte(`{"status":"healthy"}`)
-	case "sys_info":
-		host, _ := os.Hostname()
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		b, _ := json.Marshal(map[string]any{
-			"host":       host,
-			"goroutines": runtime.NumGoroutine(),
-			"heap_bytes": ms.HeapAlloc,
-			"cpus":       runtime.NumCPU(),
-		})
-		return b
-	default:
-		return []byte(`{"status":"ok"}`)
+	if err := rt.Run(ctx); err != nil {
+		log.Fatalf("runtime exit: %v", err)
 	}
 }
