@@ -10,6 +10,14 @@ const (
 	ActionSecuritySync = "security_sync"
 )
 
+// WAFRule defines a custom RE2-based WAF signature attached to an OriginRule.
+type WAFRule struct {
+	ID      string   `json:"id"`
+	Targets []string `json:"targets,omitempty"` // "uri", "headers", "body" (empty = all inspected targets)
+	Pattern string   `json:"pattern"`
+	Score   int      `json:"score,omitempty"` // defaults to 5 when <= 0
+}
+
 // OriginRule defines a host-based Origin backend and its caching/security policy.
 type OriginRule struct {
 	Host                        string    `json:"host"`
@@ -28,6 +36,8 @@ type OriginRule struct {
 	WAFMode                     string    `json:"waf_mode,omitempty"`
 	DisabledWAFRules            []string  `json:"disabled_waf_rules,omitempty"`
 	WAFInspectBody              bool      `json:"waf_inspect_body,omitempty"`
+	WAFScoreThreshold           int       `json:"waf_score_threshold,omitempty"`
+	CustomWAFRules              []WAFRule `json:"custom_waf_rules,omitempty"`
 	UpdatedAt                   time.Time `json:"updated_at,omitempty"`
 }
 

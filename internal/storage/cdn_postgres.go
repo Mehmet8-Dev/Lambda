@@ -29,16 +29,18 @@ type CDNStore interface {
 }
 
 type originExtraPolicy struct {
-	IgnoreQueryParams    []string `json:"ignore_query_params,omitempty"`
-	VaryHeaders          []string `json:"vary_headers,omitempty"`
-	BypassCookies        []string `json:"bypass_cookies,omitempty"`
-	BypassPathPrefixes   []string `json:"bypass_path_prefixes,omitempty"`
-	StripResponseCookies bool     `json:"strip_response_cookies,omitempty"`
-	ClusterRateLimitRPS  float64  `json:"cluster_rate_limit_rps,omitempty"`
-	RateLimitBurst       int      `json:"rate_limit_burst,omitempty"`
-	WAFMode              string   `json:"waf_mode,omitempty"`
-	DisabledWAFRules     []string `json:"disabled_waf_rules,omitempty"`
-	WAFInspectBody       bool     `json:"waf_inspect_body,omitempty"`
+	IgnoreQueryParams    []string           `json:"ignore_query_params,omitempty"`
+	VaryHeaders          []string           `json:"vary_headers,omitempty"`
+	BypassCookies        []string           `json:"bypass_cookies,omitempty"`
+	BypassPathPrefixes   []string           `json:"bypass_path_prefixes,omitempty"`
+	StripResponseCookies bool               `json:"strip_response_cookies,omitempty"`
+	ClusterRateLimitRPS  float64            `json:"cluster_rate_limit_rps,omitempty"`
+	RateLimitBurst       int                `json:"rate_limit_burst,omitempty"`
+	WAFMode              string             `json:"waf_mode,omitempty"`
+	DisabledWAFRules     []string           `json:"disabled_waf_rules,omitempty"`
+	WAFInspectBody       bool               `json:"waf_inspect_body,omitempty"`
+	WAFScoreThreshold    int                `json:"waf_score_threshold,omitempty"`
+	CustomWAFRules       []protocol.WAFRule `json:"custom_waf_rules,omitempty"`
 }
 
 func (s *PostgresStore) UpsertOrigin(ctx context.Context, rule protocol.OriginRule) error {
@@ -63,6 +65,8 @@ func (s *PostgresStore) UpsertOrigin(ctx context.Context, rule protocol.OriginRu
 		WAFMode:              rule.WAFMode,
 		DisabledWAFRules:     rule.DisabledWAFRules,
 		WAFInspectBody:       rule.WAFInspectBody,
+		WAFScoreThreshold:    rule.WAFScoreThreshold,
+		CustomWAFRules:       rule.CustomWAFRules,
 	})
 	if err != nil {
 		return err
@@ -142,6 +146,8 @@ ORDER BY host ASC;`
 				r.WAFMode = extra.WAFMode
 				r.DisabledWAFRules = extra.DisabledWAFRules
 				r.WAFInspectBody = extra.WAFInspectBody
+				r.WAFScoreThreshold = extra.WAFScoreThreshold
+				r.CustomWAFRules = extra.CustomWAFRules
 			}
 		}
 		out = append(out, r)

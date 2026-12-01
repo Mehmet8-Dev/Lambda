@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -57,6 +58,16 @@ func (s *Server) handleUpsertOrigin(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "waf_mode must be empty, off, detect, or on"})
 		return
+	}
+	for _, r := range req.CustomWAFRules {
+		if strings.TrimSpace(r.ID) == "" || r.Pattern == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "custom_waf_rules require non-empty id and pattern"})
+			return
+		}
+		if _, err := regexp.Compile(r.Pattern); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid custom_waf_rule pattern for " + r.ID + ": " + err.Error()})
+			return
+		}
 	}
 	u, err := url.Parse(req.OriginURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
