@@ -121,8 +121,8 @@ func (s *Server) broadcastAction(ctx context.Context, action string, payload []b
 		env.Headers = map[string]string{"action": action, "mode": "broadcast"}
 		return s.broadcaster.BroadcastEnvelope(ctx, *env), true
 	}
-	if s.scheduler != nil {
-		return s.scheduler.Broadcast(action, payload), true
+	if sched := s.getScheduler(); sched != nil {
+		return sched.Broadcast(action, payload), true
 	}
 	return 0, false
 }
@@ -141,7 +141,7 @@ func (s *Server) broadcastOrigins(ctx context.Context, cs storage.CDNStore) int 
 }
 
 func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
-	if s.broadcaster == nil && s.scheduler == nil {
+	if s.broadcaster == nil && s.getScheduler() == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broadcaster unavailable"})
 		return
 	}
@@ -205,7 +205,7 @@ func (s *Server) handleListSecurityBans(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleSecurityBans(w http.ResponseWriter, r *http.Request) {
-	if s.broadcaster == nil && s.scheduler == nil {
+	if s.broadcaster == nil && s.getScheduler() == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broadcaster unavailable"})
 		return
 	}
@@ -287,7 +287,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	if s.broadcaster == nil && s.scheduler == nil {
+	if s.broadcaster == nil && s.getScheduler() == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broadcaster unavailable"})
 		return
 	}

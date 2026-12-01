@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
@@ -26,7 +27,7 @@ type ClusterBroadcaster interface {
 type Server struct {
 	store       storage.Store
 	policy      *authorization.Policy
-	scheduler   *scheduler.Scheduler
+	scheduler   atomic.Pointer[scheduler.Scheduler]
 	broadcaster ClusterBroadcaster
 	bearerToken string
 }
@@ -36,9 +37,17 @@ func (s *Server) WithBearerToken(token string) *Server {
 	return s
 }
 
-func (s *Server) WithScheduler(scheduler *scheduler.Scheduler) *Server {
-	s.scheduler = scheduler
+func (s *Server) SetScheduler(sched *scheduler.Scheduler) {
+	s.scheduler.Store(sched)
+}
+
+func (s *Server) WithScheduler(sched *scheduler.Scheduler) *Server {
+	s.SetScheduler(sched)
 	return s
+}
+
+func (s *Server) getScheduler() *scheduler.Scheduler {
+	return s.scheduler.Load()
 }
 
 func (s *Server) WithBroadcaster(b ClusterBroadcaster) *Server {
@@ -92,7 +101,8 @@ type createShardsRequest struct {
 }
 
 func (s *Server) handleCreateShards(w http.ResponseWriter, r *http.Request) {
-	if s.scheduler == nil {
+	sched := s.getScheduler()
+	if sched == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scheduler unavailable"})
 		return
 	}
@@ -117,7 +127,7 @@ func (s *Server) handleCreateShards(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	n, err := s.scheduler.SplitAndDispatchForCapabilities(ctx, s.store, req.JobID, req.Action, req.Capability, chunks)
+	n, err := sched.SplitAndDispatchForCapabilities(ctx, s.store, req.JobID, req.Action, req.Capability, chunks)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return

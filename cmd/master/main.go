@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -110,12 +111,6 @@ func main() {
 		"ping", "health_check", "sys_info",
 		protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionConfigSync, protocol.ActionSecuritySync,
 	)
-	sched := scheduler.NewScheduler(broker, policy, 256, 4)
-	if isLeader {
-		sched.Start(ctx)
-		defer sched.Stop()
-		go sched.StartDBPoller(ctx, store, 2*time.Second)
-	}
 
 	publishPeers := func() {
 		peers, err := store.ListPeers(ctx)
@@ -154,10 +149,72 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", exporter)
 	control := controlhttp.NewServer(store, policy).WithBearerToken(controlToken).WithBroadcaster(clusterBus)
-	if isLeader {
-		control.WithScheduler(sched)
-	}
 	control.RegisterRoutes(mux)
+
+	var (
+		leaderMu     sync.Mutex
+		leaderCancel context.CancelFunc
+		activeSched  *scheduler.Scheduler
+	)
+	stopActiveLeader := func() {
+		leaderMu.Lock()
+		defer leaderMu.Unlock()
+		control.SetScheduler(nil)
+		if leaderCancel != nil {
+			leaderCancel()
+			leaderCancel = nil
+		}
+		if activeSched != nil {
+			activeSched.Stop()
+			activeSched = nil
+		}
+	}
+	startActiveLeader := func() {
+		leaderMu.Lock()
+		defer leaderMu.Unlock()
+		if activeSched != nil || ctx.Err() != nil {
+			return
+		}
+		lCtx, lCancel := context.WithCancel(ctx)
+		s := scheduler.NewScheduler(broker, policy, 256, 4)
+		s.Start(lCtx)
+		go s.StartDBPoller(lCtx, store, 2*time.Second)
+		control.SetScheduler(s)
+		leaderCancel = lCancel
+		activeSched = s
+	}
+	if isLeader {
+		startActiveLeader()
+	}
+	defer stopActiveLeader()
+
+	// Continuously monitor/acquire leadership so a follower promotes automatically on leader crash.
+	go func() {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		wasLeader := isLeader
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				acquired, acqErr := store.AcquireLeadership(ctx, *masterID)
+				if acqErr != nil {
+					log.Printf("[master] leadership check error: %v", acqErr)
+					continue
+				}
+				if acquired && !wasLeader {
+					log.Printf("[master] promoted to leader id=%s", *masterID)
+					startActiveLeader()
+					wasLeader = true
+				} else if !acquired && wasLeader {
+					log.Printf("[master] lost leadership id=%s", *masterID)
+					stopActiveLeader()
+					wasLeader = false
+				}
+			}
+		}
+	}()
 	metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		log.Printf("[master] metrics listening on %s/metrics", *metricsAddr)
