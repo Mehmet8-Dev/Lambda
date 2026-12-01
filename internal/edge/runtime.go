@@ -40,6 +40,7 @@ type Config struct {
 	EdgeHTTPAddr      string
 	EdgeQUICAddr      string
 	EdgeP2PAddr       string
+	EdgeMetricsAddr   string
 	AdvertiseHTTPAddr string
 	AdvertiseQUICAddr string
 	AdvertiseP2PAddr  string
@@ -177,6 +178,7 @@ func (r *Runtime) initEdgeServer() error {
 		HTTPAddr:          r.cfg.EdgeHTTPAddr,
 		QUICAddr:          r.cfg.EdgeQUICAddr,
 		P2PAddr:           r.cfg.EdgeP2PAddr,
+		MetricsAddr:       r.cfg.EdgeMetricsAddr,
 		AdvertiseHTTPAddr: r.cfg.AdvertiseHTTPAddr,
 		AdvertiseQUICAddr: r.cfg.AdvertiseQUICAddr,
 		AdvertiseP2PAddr:  r.cfg.AdvertiseP2PAddr,

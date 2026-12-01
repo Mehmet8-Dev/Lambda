@@ -31,6 +31,7 @@ func main() {
 	edgeAddr := flag.String("edge-addr", "", "optional Edge HTTP/1.1+HTTP/2 listen address (e.g. :8444)")
 	edgeQUICAddr := flag.String("edge-quic-addr", "", "optional Edge HTTP/3 UDP listen address (defaults to -edge-addr)")
 	edgeP2PAddr := flag.String("edge-p2p-addr", "", "optional Edge internal mTLS P2P cache listen address (e.g. :9443)")
+	edgeMetricsAddr := flag.String("edge-metrics-addr", "", "optional Edge local Prometheus /metrics listen address (e.g. 127.0.0.1:9100)")
 	advertiseEdgeAddr := flag.String("advertise-edge-addr", "", "optional public host:port advertised to Control Plane and Router")
 	advertiseQUICAddr := flag.String("advertise-quic-addr", "", "optional public host:port advertised for HTTP/3")
 	advertiseP2PAddr := flag.String("advertise-p2p-addr", "", "optional public host:port advertised for P2P cache mesh")
@@ -86,6 +87,7 @@ func main() {
 		EdgeHTTPAddr:        *edgeAddr,
 		EdgeQUICAddr:        *edgeQUICAddr,
 		EdgeP2PAddr:         *edgeP2PAddr,
+		EdgeMetricsAddr:     *edgeMetricsAddr,
 		AdvertiseHTTPAddr:   *advertiseEdgeAddr,
 		AdvertiseQUICAddr:   *advertiseQUICAddr,
 		AdvertiseP2PAddr:    *advertiseP2PAddr,

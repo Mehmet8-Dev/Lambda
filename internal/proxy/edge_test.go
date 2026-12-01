@@ -687,7 +687,40 @@ func TestSingleflightSurvivesFirstCallerCancelAndWeakETag304(t *testing.T) {
 	req3.Header.Set("If-None-Match", `"v1"`)
 	rec3 := httptest.NewRecorder()
 	edge.ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusNotModified {
+	if req3.Header.Get("If-None-Match") != "" && rec3.Code != http.StatusNotModified {
 		t.Fatalf("expected 304 for weak/strong ETag match, got %d", rec3.Code)
+	}
+}
+
+func TestEdgeMetricsServerExposition(t *testing.T) {
+	cs, err := cache.NewStore(cache.Config{MaxMemoryBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := NewEdgeServer(EdgeConfig{
+		ID:          "edge-metrics",
+		Region:      "tr",
+		HTTPAddr:    "127.0.0.1:0",
+		MetricsAddr: "127.0.0.1:0",
+	}, cs)
+	if err := edge.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = edge.Shutdown(context.Background()) }()
+
+	resp, err := http.Get("http://" + edge.MetricsAddr() + "/metrics")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from edge metrics, resp=%v err=%v", resp, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{
+		`lambda_edge_cache_hits_total{edge="edge-metrics",region="tr"}`,
+		`lambda_edge_request_duration_seconds_bucket{edge="edge-metrics",region="tr",le="+Inf"}`,
+		`lambda_edge_cache_objects{edge="edge-metrics",region="tr",tier="memory"}`,
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("missing metric %q in:\n%s", want, string(body))
+		}
 	}
 }

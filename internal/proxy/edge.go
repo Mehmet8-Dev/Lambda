@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -37,6 +38,7 @@ type EdgeConfig struct {
 	HTTPAddr          string
 	QUICAddr          string
 	P2PAddr           string
+	MetricsAddr       string
 	AdvertiseHTTPAddr string
 	AdvertiseQUICAddr string
 	AdvertiseP2PAddr  string
@@ -69,18 +71,21 @@ type EdgeServer struct {
 	originClient *http.Client
 	p2pClient    *http.Client
 
-	httpSrv  *http.Server
-	acmeSrv  *http.Server
-	h3Srv    *http3.Server
-	p2pSrv   *http.Server
-	httpLn   net.Listener
-	acmeLn   net.Listener
-	p2pLn    net.Listener
-	udpConn  net.PacketConn
-	httpAddr string
-	quicAddr string
-	quicPort string
-	p2pAddr  string
+	httpSrv    *http.Server
+	acmeSrv    *http.Server
+	h3Srv      *http3.Server
+	p2pSrv     *http.Server
+	metricsSrv *http.Server
+	httpLn     net.Listener
+	acmeLn     net.Listener
+	p2pLn      net.Listener
+	metricsLn  net.Listener
+	udpConn    net.PacketConn
+	httpAddr   string
+	quicAddr   string
+	quicPort   string
+	p2pAddr    string
+	metricsAddr string
 
 	cacheHits   atomic.Uint64
 	cacheMisses atomic.Uint64
@@ -90,6 +95,11 @@ type EdgeServer struct {
 	bytesServed atomic.Uint64
 	originBytes atomic.Uint64
 	activeConns atomic.Int64
+
+	// Request duration histogram buckets (<=5ms, <=10ms, <=50ms, <=100ms, <=500ms, <=1s, +Inf)
+	latBuckets [7]atomic.Uint64
+	latCount   atomic.Uint64
+	latSumNs   atomic.Uint64
 
 	bgCtx     context.Context
 	bgCancel  context.CancelFunc
@@ -249,6 +259,33 @@ func (e *EdgeServer) Start() error {
 			}
 		}()
 	}
+
+	if e.cfg.MetricsAddr != "" {
+		ln, err := net.Listen("tcp", e.cfg.MetricsAddr)
+		if err != nil {
+			_ = e.Shutdown(context.Background())
+			return err
+		}
+		e.metricsLn = ln
+		e.metricsAddr = ln.Addr().String()
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /metrics", e.handleEdgeMetrics)
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		})
+		e.metricsSrv = &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      15 * time.Second,
+		}
+		go func() {
+			if err := e.metricsSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("[edge %s] metrics serve error: %v", e.cfg.ID, err)
+			}
+		}()
+	}
 	return nil
 }
 
@@ -278,6 +315,11 @@ func (e *EdgeServer) Shutdown(ctx context.Context) error {
 			firstErr = err
 		}
 	}
+	if e.metricsSrv != nil {
+		if err := e.metricsSrv.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if e.cache != nil {
 		if err := e.cache.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -304,6 +346,8 @@ func (e *EdgeServer) P2PAddr() string {
 	}
 	return e.p2pAddr
 }
+
+func (e *EdgeServer) MetricsAddr() string { return e.metricsAddr }
 
 func (e *EdgeServer) HasOriginHost(host string) bool {
 	_, ok := e.lookupOrigin(host)
@@ -394,9 +438,11 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.activeConns.Add(1)
 	defer e.activeConns.Add(-1)
 
+	reqStart := time.Now()
 	cw := &countingResponseWriter{ResponseWriter: w}
 	defer func() {
 		e.bytesServed.Add(cw.bytes)
+		e.observeDuration(time.Since(reqStart))
 	}()
 
 	cw.Header().Set("X-Edge-ID", e.cfg.ID)
@@ -768,4 +814,48 @@ func (w *countingResponseWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+var latBucketBounds = [6]time.Duration{
+	5 * time.Millisecond,
+	10 * time.Millisecond,
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+	500 * time.Millisecond,
+	1 * time.Second,
+}
+
+func (e *EdgeServer) observeDuration(d time.Duration) {
+	e.latCount.Add(1)
+	e.latSumNs.Add(uint64(d.Nanoseconds()))
+	for i, bound := range latBucketBounds {
+		if d <= bound {
+			e.latBuckets[i].Add(1)
+		}
+	}
+	e.latBuckets[6].Add(1) // +Inf
+}
+
+func (e *EdgeServer) handleEdgeMetrics(w http.ResponseWriter, _ *http.Request) {
+	st := e.cache.Stats()
+	lbl := fmt.Sprintf(`edge="%s",region="%s"`, strings.ReplaceAll(e.cfg.ID, `"`, `\"`), strings.ReplaceAll(e.cfg.Region, `"`, `\"`))
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "# TYPE lambda_edge_cache_hits_total counter\nlambda_edge_cache_hits_total{%s} %d\n", lbl, e.cacheHits.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_cache_misses_total counter\nlambda_edge_cache_misses_total{%s} %d\n", lbl, e.cacheMisses.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_peer_hits_total counter\nlambda_edge_peer_hits_total{%s} %d\n", lbl, e.peerHits.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_rate_limited_total counter\nlambda_edge_rate_limited_total{%s} %d\n", lbl, e.rateLimited.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_waf_blocked_total counter\nlambda_edge_waf_blocked_total{%s} %d\n", lbl, e.wafBlocked.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_bytes_served_total counter\nlambda_edge_bytes_served_total{%s} %d\n", lbl, e.bytesServed.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_origin_bytes_total counter\nlambda_edge_origin_bytes_total{%s} %d\n", lbl, e.originBytes.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_active_connections gauge\nlambda_edge_active_connections{%s} %d\n", lbl, e.activeConns.Load())
+	fmt.Fprintf(w, "# TYPE lambda_edge_cache_evictions_total counter\nlambda_edge_cache_evictions_total{%s} %d\n", lbl, st.Evictions)
+	fmt.Fprintf(w, "# TYPE lambda_edge_cache_objects gauge\nlambda_edge_cache_objects{%s,tier=\"memory\"} %d\nlambda_edge_cache_objects{%s,tier=\"disk\"} %d\n", lbl, st.MemoryObjects, lbl, st.DiskObjects)
+	fmt.Fprintf(w, "# TYPE lambda_edge_cache_bytes gauge\nlambda_edge_cache_bytes{%s,tier=\"memory\"} %d\nlambda_edge_cache_bytes{%s,tier=\"disk\"} %d\n", lbl, st.MemoryBytes, lbl, st.DiskBytes)
+	fmt.Fprintln(w, "# TYPE lambda_edge_request_duration_seconds histogram")
+	bounds := []string{"0.005", "0.01", "0.05", "0.1", "0.5", "1", "+Inf"}
+	for i, le := range bounds {
+		fmt.Fprintf(w, "lambda_edge_request_duration_seconds_bucket{%s,le=\"%s\"} %d\n", lbl, le, e.latBuckets[i].Load())
+	}
+	fmt.Fprintf(w, "lambda_edge_request_duration_seconds_sum{%s} %.6f\n", lbl, float64(e.latSumNs.Load())/1e9)
+	fmt.Fprintf(w, "lambda_edge_request_duration_seconds_count{%s} %d\n", lbl, e.latCount.Load())
 }
