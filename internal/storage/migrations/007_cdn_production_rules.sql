@@ -1,0 +1,1 @@
+ALTER TABLE cdn_origins ADD COLUMN IF NOT EXISTS policy_json JSONB NOT NULL DEFAULT '{}'::jsonb;

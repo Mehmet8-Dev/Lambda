@@ -1,0 +1,15 @@
+CREATE TABLE IF NOT EXISTS cdn_origins (
+	host TEXT PRIMARY KEY,
+	origin_url TEXT NOT NULL,
+	default_ttl_seconds INTEGER NOT NULL DEFAULT 60,
+	max_object_bytes BIGINT NOT NULL DEFAULT 67108864,
+	cacheable_methods TEXT NOT NULL DEFAULT 'GET,HEAD',
+	stale_while_revalidate_seconds INTEGER NOT NULL DEFAULT 0,
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE slave_peers ADD COLUMN IF NOT EXISTS region TEXT NOT NULL DEFAULT '';
+ALTER TABLE slave_peers ADD COLUMN IF NOT EXISTS edge_http_addr TEXT NOT NULL DEFAULT '';
+ALTER TABLE slave_peers ADD COLUMN IF NOT EXISTS edge_quic_addr TEXT NOT NULL DEFAULT '';
+ALTER TABLE slave_peers ADD COLUMN IF NOT EXISTS edge_p2p_addr TEXT NOT NULL DEFAULT '';
+ALTER TABLE slave_peers ADD COLUMN IF NOT EXISTS telemetry_json JSONB NOT NULL DEFAULT '{}'::jsonb;
