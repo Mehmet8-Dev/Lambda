@@ -31,6 +31,8 @@ func main() {
 	edgeTLS := flag.Bool("edge-tls", true, "whether edges serve HTTPS")
 	caFile := flag.String("ca", "certs/ca.crt", "optional CA cert for probing TLS edges")
 	subnets := flag.String("subnets", "", "comma-separated CIDR=region mappings (e.g. 10.1.0.0/16=tr,10.2.0.0/16=de)")
+	geoipDB := flag.String("geoip-db", "", "optional path to MaxMind GeoLite2/MMDB database for IP-to-region routing")
+	geoipMap := flag.String("geoip-map", "", "optional comma-separated country/continent=region overrides (e.g. gb=de,eu=nl,na=us)")
 	syncInterval := flag.Duration("sync-interval", 3*time.Second, "control plane sync interval")
 	probeInterval := flag.Duration("probe-interval", 5*time.Second, "edge RTT probe interval")
 	logFormat := flag.String("log-format", "text", "log format: text or json")
@@ -64,11 +66,22 @@ func main() {
 		log.Fatalf("control client tls: %v", err)
 	}
 
+	var geoResolver *routing.GeoIPResolver
+	if *geoipDB != "" {
+		geoResolver, err = routing.OpenGeoIP(*geoipDB, routing.ParseGeoMap(*geoipMap))
+		if err != nil {
+			log.Fatalf("open geoip db: %v", err)
+		}
+		defer geoResolver.Close()
+		log.Printf("[router] loaded MaxMind GeoIP database: %s", *geoipDB)
+	}
+
 	r := routing.NewRouter(routing.Config{
 		EdgeTLS:          *edgeTLS,
 		EdgeClientTLS:    edgeClientTLS,
 		ControlClientTLS: controlClientTLS,
 		SubnetRegions:    parseSubnets(*subnets),
+		GeoIP:            geoResolver,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
