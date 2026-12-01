@@ -138,11 +138,22 @@ func (e *EdgeServer) fetchFromOrigin(
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
 
+	if err := e.breakers.Allow(rule.OriginURL); err != nil {
+		return fetchedObject{}, err
+	}
+
 	resp, err := e.originClient.Do(req)
 	if err != nil {
+		e.breakers.RecordFailure(rule.OriginURL)
 		return fetchedObject{}, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= http.StatusInternalServerError {
+		e.breakers.RecordFailure(rule.OriginURL)
+	} else {
+		e.breakers.RecordSuccess(rule.OriginURL)
+	}
 
 	if resp.StatusCode == http.StatusNotModified {
 		ttl, swr, _ := cache.IsCacheable(method, http.StatusOK, http.Header{}, resp.Header, rule)
@@ -365,12 +376,25 @@ func (e *EdgeServer) forwardBypass(w http.ResponseWriter, r *http.Request, rule 
 	outReq.Header.Set("X-Forwarded-Host", r.Host)
 	outReq.Header.Set("Via", "1.1 lambda-edge-"+e.cfg.ID)
 
+	if err := e.breakers.Allow(rule.OriginURL); err != nil {
+		w.Header().Set("X-Lambda-Circuit", "open")
+		http.Error(w, "origin circuit breaker open", http.StatusServiceUnavailable)
+		return
+	}
+
 	resp, err := e.originClient.Do(outReq)
 	if err != nil {
+		e.breakers.RecordFailure(rule.OriginURL)
 		http.Error(w, "origin unreachable: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= http.StatusInternalServerError {
+		e.breakers.RecordFailure(rule.OriginURL)
+	} else {
+		e.breakers.RecordSuccess(rule.OriginURL)
+	}
 
 	dst := w.Header()
 	for k, vals := range sanitizeHeaders(resp.Header) {

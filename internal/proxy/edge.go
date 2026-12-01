@@ -52,14 +52,16 @@ type EdgeConfig struct {
 	MaxFetchBytes     int64
 	OriginTimeout     time.Duration
 	PeerTimeout       time.Duration
+	CircuitBreaker    CircuitBreakerConfig
 }
 
 // EdgeServer serves external client traffic over HTTP/1.1, HTTP/2, and HTTP/3
 // backed by a multi-tier cache and consistent-hash P2P cooperative caching.
 type EdgeServer struct {
-	cfg   EdgeConfig
-	cache *cache.Store
-	guard *SecurityGuard
+	cfg      EdgeConfig
+	cache    *cache.Store
+	guard    *SecurityGuard
+	breakers *CircuitBreakerRegistry
 
 	originMu sync.RWMutex
 	origins  map[string]protocol.OriginRule
@@ -137,10 +139,11 @@ func NewEdgeServer(cfg EdgeConfig, store *cache.Store) *EdgeServer {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &EdgeServer{
-		cfg:     cfg,
-		cache:   store,
-		guard:   NewSecurityGuard(cfg.Security),
-		origins: make(map[string]protocol.OriginRule),
+		cfg:      cfg,
+		cache:    store,
+		guard:    NewSecurityGuard(cfg.Security),
+		breakers: NewCircuitBreakerRegistry(cfg.CircuitBreaker),
+		origins:  make(map[string]protocol.OriginRule),
 		peerMap: make(map[string]storage.PeerRecord),
 		originClient: &http.Client{
 			Timeout: cfg.OriginTimeout,
@@ -536,45 +539,50 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer fillCancel()
 
 		// Conditional revalidation if expired entry with ETag exists.
-		if res, effectiveKey, hit := e.lookupCache(r.Method, host, normPath, enc, varySig); hit && res.Expired && res.Entry.ETag != "" {
-			fetched, err := e.fetchFromOrigin(fillCtx, rule, r.Method, host, normPath, enc, varySig, res.Entry.ETag, r.Header, streamTee, nil)
-			if err == nil && fetched.notModified {
-				now := time.Now()
-				var staleUntil time.Time
-				if fetched.swr > 0 {
-					staleUntil = now.Add(fetched.ttl + fetched.swr)
-				}
-				e.cache.RefreshTTL(effectiveKey, now.Add(fetched.ttl), staleUntil, fetched.headers)
-				if refreshed, ok := e.cache.Get(effectiveKey); ok {
-					e.cacheHits.Add(1)
+		var staleFallback *cache.LookupResult
+		if res, effectiveKey, hit := e.lookupCache(r.Method, host, normPath, enc, varySig); hit && res.Expired {
+			resCopy := res
+			staleFallback = &resCopy
+			if res.Entry.ETag != "" {
+				fetched, err := e.fetchFromOrigin(fillCtx, rule, r.Method, host, normPath, enc, varySig, res.Entry.ETag, r.Header, streamTee, nil)
+				if err == nil && fetched.notModified {
+					now := time.Now()
+					var staleUntil time.Time
+					if fetched.swr > 0 {
+						staleUntil = now.Add(fetched.ttl + fetched.swr)
+					}
+					e.cache.RefreshTTL(effectiveKey, now.Add(fetched.ttl), staleUntil, fetched.headers)
+					if refreshed, ok := e.cache.Get(effectiveKey); ok {
+						e.cacheHits.Add(1)
+						return fillResult{
+							entry:       refreshed.Entry,
+							open:        refreshed.OpenReader,
+							cacheStatus: "REVALIDATED",
+							tier:        refreshed.Tier,
+						}, nil
+					}
+				} else if err == nil {
+					e.cacheMisses.Add(1)
+					if fetched.alreadyServed {
+						return fillResult{
+							entry:         fetched.entry,
+							open:          fetched.open,
+							cacheStatus:   "MISS",
+							tier:          "disk-stream",
+							alreadyServed: true,
+						}, nil
+					}
+					status := "BYPASS"
+					if fetched.cacheable {
+						_ = e.cache.Put(fetched.entry, fetched.body)
+						status = "MISS"
+					}
 					return fillResult{
-						entry:       refreshed.Entry,
-						open:        refreshed.OpenReader,
-						cacheStatus: "REVALIDATED",
-						tier:        refreshed.Tier,
+						entry:       fetched.entry,
+						open:        func() (io.ReadSeekCloser, error) { return nopReadSeekCloser{bytes.NewReader(fetched.body)}, nil },
+						cacheStatus: status,
 					}, nil
 				}
-			} else if err == nil {
-				e.cacheMisses.Add(1)
-				if fetched.alreadyServed {
-					return fillResult{
-						entry:         fetched.entry,
-						open:          fetched.open,
-						cacheStatus:   "MISS",
-						tier:          "disk-stream",
-						alreadyServed: true,
-					}, nil
-				}
-				status := "BYPASS"
-				if fetched.cacheable {
-					_ = e.cache.Put(fetched.entry, fetched.body)
-					status = "MISS"
-				}
-				return fillResult{
-					entry:       fetched.entry,
-					open:        func() (io.ReadSeekCloser, error) { return nopReadSeekCloser{bytes.NewReader(fetched.body)}, nil },
-					cacheStatus: status,
-				}, nil
 			}
 		}
 
@@ -610,6 +618,15 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Direct Origin fetch (streams directly to cw + disk when > MemoryObjectMaxBytes).
 		fetched, err := e.fetchFromOrigin(fillCtx, rule, r.Method, host, normPath, enc, varySig, "", r.Header, streamTee, nil)
 		if err != nil {
+			if staleFallback != nil {
+				e.cacheHits.Add(1)
+				return fillResult{
+					entry:       staleFallback.Entry,
+					open:        staleFallback.OpenReader,
+					cacheStatus: "STALE-ERROR",
+					tier:        staleFallback.Tier,
+				}, nil
+			}
 			return nil, err
 		}
 		e.cacheMisses.Add(1)
@@ -647,6 +664,11 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}, nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrOriginCircuitOpen) {
+			cw.Header().Set("X-Lambda-Circuit", "open")
+			http.Error(cw, "origin circuit breaker open", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(cw, "upstream error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
