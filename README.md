@@ -1,73 +1,43 @@
-# Lambda — Distributed Self-Hosted CDN & Control Plane
+# Lambda — Distributed Self-Hosted CDN & mTLS Control Plane
 
-Lambda is a high-performance, modular **Distributed Content Delivery Network (CDN)** and **Master–Edge Control Plane** built from scratch in Go. It separates a strongly consistent, mTLS-secured **Control Plane** (PostgreSQL + gRPC streaming + `LISTEN/NOTIFY` multi-master bus) from a high-throughput **Edge Data Plane** (HTTP/1.1, HTTP/2, HTTP/3 QUIC, Brotli/Gzip, sharded RAM + Pebble disk cache, consistent-hash P2P cooperative caching, Edge WAF, and ACME TLS).
+## Why Lambda?
 
-## Repository Layout
+Organizations running self-hosted edge infrastructure typically face a tradeoff between vendor-locked SaaS CDNs and fragmented single-node reverse proxies:
 
-```text
-Lambda/
-├── api/control/v1/        # Protobuf & gRPC ControlService contract
-├── cmd/
-│   ├── master/            # Control Plane server (gRPC mTLS, Control HTTP API, Prometheus)
-│   ├── slave/             # Edge / Slave CLI entrypoint (delegates to internal/edge)
-│   ├── router/            # Geo/Latency-aware DNS & L7 HTTP router
-│   ├── cdnbench/          # Built-in Origin test server & HTTP/1.1-2-3 CDN benchmark CLI
-│   └── benchmark/         # Control Plane gRPC connection & heartbeat benchmark CLI
-├── internal/
-│   ├── authentication/    # mTLS cert loaders, backoff, RFC 8555 ACME/Let's Encrypt manager
-│   ├── authorization/     # Action allowlist policy engine
-│   ├── cache/             # 64-shard RAM LRU + Pebble metadata index + streaming disk blobs
-│   ├── connection/        # In-memory session broker & bounded backpressure channels
-│   ├── controlhttp/       # Bearer-authenticated Control REST API (/origins, /purge, /edges, /security/bans)
-│   ├── edge/              # Edge node runtime bootstrap & control-plane action dispatcher
-│   ├── metrics/           # Prometheus /metrics exporter (Control Plane + per-Edge CDN metrics)
-│   ├── netguard/          # Private-IP / cloud metadata SSRF URL validator & socket-level dialer guard
-│   ├── protocol/          # ChaCha20-Poly1305 payload codec
-│   ├── proxy/             # Edge HTTP/1.1-2-3 server, Brotli/Gzip, P2P Origin Shield, WAF & rate limiter
-│   ├── routing/           # Edge RTT probing, region/load scoring, GeoDNS (miekg/dns), L7 HTTP router
-│   ├── scheduler/         # Bounded worker pool, DB poller, FNV-32a consistent HashRing
-│   ├── storage/           # PostgreSQL store, embedded SQL migrations, LISTEN/NOTIFY ClusterBus
-│   ├── telemetry/         # Rate-limited heartbeat tracker & stale TTL sweeper
-│   └── transport/         # Bidirectional gRPC stream handler & custom DNS/TLS dialer
-├── pkg/protocol/          # Shared Envelope & CDN contract structs
-├── deploy/                # Production Dockerfile, docker-compose, systemd units, sysctl tuning
-├── scripts/               # Certificate generator & 1-command local CDN lab harness
-├── docs/                  # Architecture, Protocol, and Benchmark documentation
-└── tests/                 # Integration, stress, and micro-benchmark suites
-```
+- **The Problem:** Public managed CDNs require terminating TLS keys on third-party networks and charge unpredictable per-GB egress bills, while traditional single-instance Nginx/Varnish setups lack PostgreSQL-backed multi-master coordination, instant cluster-wide cache invalidation, mTLS P2P Origin Shielding, HTTP/3 (QUIC), integrated ACME automation, and Geo/Latency DNS + L7 routing in one cohesive system.
+- **How Lambda Differs:**
+  - **Strict Control / Data Plane Separation:** Master coordination runs over TLS 1.3 mTLS gRPC streams with optional ChaCha20-Poly1305 end-to-end payload encryption (`cmd/master`), while client traffic terminates directly on Edge nodes (`cmd/slave` / `internal/proxy`) over HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) without traversing the Control Plane.
+  - **Two-Tier Streaming Cache + P2P Origin Shield:** Combines a 64-shard in-memory LRU with a Pebble metadata index and generation-isolated disk blobs (`PutStream` simultaneous disk+client streaming) alongside consistent-hash FNV-32a mTLS peer shielding (`/_lambda/peer`).
+  - **Multi-Master HA & Real-Time State Sync:** Coordinates PostgreSQL advisory-lock leader election with automatic follower promotion, `LISTEN/NOTIFY` cluster event replay (`cluster_events`), and persistent `security_bans` / `configs` across all Masters and Edges.
+  - **Defense-in-Depth & Upstream Resilience:** Compiled RE2 multi-target Edge WAF with anomaly scoring (`waf_score_threshold`, `custom_waf_rules`), 64-shard bounded per-IP/cluster rate limiting, trusted-proxy right-to-left `X-Forwarded-For` parsing, per-origin passive circuit breaking (`503` + `STALE-ERROR`), and optional `-block-private-origins` SSRF + DNS-rebinding socket guards (`net.Dialer.Control`).
 
-## Key Capabilities
+---
 
-* **Control Plane (`cmd/master`):**
-  * mTLS-authenticated gRPC bidirectional stream with ChaCha20-Poly1305 end-to-end payload encryption and context-aware stream shutdown.
-  * Multi-Master HA via PostgreSQL advisory locks (`masters`) with automatic follower failover promotion and real-time `LISTEN/NOTIFY` (`cluster_events`) broker synchronization with reconnect catch-up so follower Masters propagate `origin_sync`, `purge_cache`, `security_sync`, `config_sync`, and `peer_list` across all connected Edges.
-  * Bearer-protected Control REST API (`127.0.0.1:9090` by default, requires `-control-token-file`) with optional HTTPS/mTLS (`-control-tls`, `-control-mtls`, `-control-cert`, `-control-key`), optional public-origin SSRF enforcement (`-block-private-origins`), persistent security IP bans (`security_bans`), and dynamic global Edge configuration (`configs`).
-* **Edge Data Plane (`cmd/slave` + `internal/edge` + `internal/proxy` + `internal/cache`):**
-  * Dual-stack **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC)** with automatic `Alt-Svc` advertisement (using public `-advertise-quic-addr`), dynamic Brotli/Gzip negotiation (`Vary: Accept-Encoding`), pooled writers/buffers, and bounded origin decompression.
-  * **Two-Tier Cache:** 64-shard in-memory LRU for hot objects paired with a **Pebble** metadata/LRU/null-framed prefix index and generation-isolated disk blobs (plus startup orphan cleanup); `PutStream` streams multi-gigabyte files to disk and the client simultaneously with a pooled 32 KiB buffer.
-  * **HTTP Semantics, Resilience & Safety:** `singleflight` thundering-herd collapse decoupled from first-caller cancellation, per-origin passive **circuit breaker** (`503` + `X-Lambda-Circuit: open`) with **stale-if-error** (`X-Cache: STALE-ERROR`), `HEAD` `Content-Length` preservation, weak/strong `ETag` (`304` revalidation), deduplicated `stale-while-revalidate`, `Range` (`206 Partial Content`), query-parameter stripping (`ignore_query_params`), custom `vary_headers`, cookie/path bypasses, SSRF-safe origin URL resolution + optional `-block-private-origins` socket-level DNS-rebinding protection (`net.Dialer.Control`), and `Set-Cookie` cache-leak protection (`strip_response_cookies`).
-  * **P2P Origin Shield:** Uses [sharding.go](file:///home/mehmet/Lambda/internal/scheduler/sharding.go) `HashRing` + mTLS `/_lambda/peer` with `Vary` header propagation to fetch cold cluster objects via their consistent-hash owner (`X-Cache: PEER-HIT`).
-  * **Edge Security & Observability:** Public `-advertise-*` flags, automatic **ACME / Let's Encrypt** (isolated from internal mTLS fallback), 64-shard bounded per-IP and cluster-scaled rate limiting, `-trusted-proxies` right-to-left XFF parsing, persistent cluster IP bans, compiled RE2 multi-target WAF rule engine (`waf-sqli`, `waf-xss`, `waf-rce`, `waf-ssti`, headers/URI/body inspection, `waf_score_threshold` anomaly scoring, `custom_waf_rules`), dedicated `-edge-metrics-addr` Prometheus `/metrics` (including circuit breaker gauges/counters and latency histograms), and structured `log/slog` (`-log-format=json|text`).
-* **Routing Engine (`cmd/router`):**
-  * Polls `/api/v1/edges` (with optional HTTPS/mTLS Control Plane client `-control https://... -control-cert -control-key`), probes `/_lambda/health` RTT, and routes clients via **Geo/Latency DNS** (EDNS0 Client Subnet, regional subdomain, IP `A`/`AAAA` and hostname `CNAME` records) or **L7 HTTP (`redirect` / `proxy`)**.
+## Quick Start
 
-## Quick Start (Local Lab & Tests)
+### 1. Build Natively or Run Local Multi-Node Lab (`Go 1.26+` or `Docker`)
 
 ```bash
-# Run full unit + integration test suite with race detector
-make test
+# Option A: Build all native binaries into bin/ (master, slave, router, cdnbench, benchmark)
+make build
 
-# Run PostgreSQL storage integration tests against ephemeral Docker Postgres
+# Option B: Spin up the full local 3-Edge CDN Lab (Docker PostgreSQL + 1 Master + 3 Edges TR/DE/NL + Router + Origin + H2/H3 Benchmarks)
+make cdn-lab
+
+# Option C: Run full race-detector test suite & live Docker PostgreSQL integration tests
+make test
 make test-db
 
-# Start Docker PostgreSQL + 1 Master + 3 Edges (TR/DE/NL) + 1 Origin + 1 Router + H2/H3 Benchmarks
-make cdn-lab
+# Option D: Build the multi-stage non-root Alpine container image (lambda-master, lambda-edge, lambda-router, lambda-cdnbench)
+docker build -f deploy/Dockerfile -t lambda-cdn:local .
 ```
 
-## Control API Examples
+### 2. Configure Origins, Purge & Security via Control REST API
+
+With `master` running (default HTTP `127.0.0.1:9090`, or HTTPS/mTLS when `-control-tls` / `-control-mtls` are enabled):
 
 ```bash
-# Upsert an Origin policy with query normalization and WAF tuning
+# Register or update an Origin policy (caching rules, query stripping, Vary, cluster rate limit, RE2 WAF & custom rules)
 curl -X PUT http://127.0.0.1:9090/api/v1/origins \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
@@ -80,27 +50,282 @@ curl -X PUT http://127.0.0.1:9090/api/v1/origins \
     "vary_headers": ["Accept-Language"],
     "bypass_path_prefixes": ["/admin"],
     "cluster_rate_limit_rps": 300,
-    "waf_mode": "on"
+    "waf_mode": "on",
+    "waf_score_threshold": 5,
+    "custom_waf_rules": [
+      {"id": "custom-header-guard", "targets": ["headers"], "pattern": "(?i)x-bypass:\\s*true", "score": 5}
+    ]
   }'
 
-# Instant cluster-wide cache purge (exact or prefix)
+# Instant cluster-wide cache invalidation (exact or prefix across RAM LRU + Pebble disk)
 curl -X POST http://127.0.0.1:9090/api/v1/purge \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{"host":"cdn.example.local","mode":"prefix","path":"/static/"}'
 
-# Push cluster-wide IP/CIDR ban list to all Edges
+# Persist & broadcast cluster-wide IP/CIDR bans to all online and future Edges
 curl -X POST http://127.0.0.1:9090/api/v1/security/bans \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{"blocked_ips":["203.0.113.0/24"]}'
+
+# Inspect live Edge inventory & telemetry
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:9090/api/v1/edges
 ```
 
-## Production Deployment
+### 3. Choosing the Right Binary
 
-Production container manifests, systemd units, and Linux QUIC/BBR sysctl tuning live under [deploy/](file:///home/mehmet/Lambda/deploy):
-* [Dockerfile](file:///home/mehmet/Lambda/deploy/Dockerfile) & [docker-compose.prod.yml](file:///home/mehmet/Lambda/deploy/docker-compose.prod.yml)
-* [99-lambda-cdn.conf](file:///home/mehmet/Lambda/deploy/sysctl/99-lambda-cdn.conf) (`net.core.rmem_max = 7500000` for HTTP/3 QUIC + BBR)
-* [lambda-master.service](file:///home/mehmet/Lambda/deploy/systemd/lambda-master.service), [lambda-edge.service](file:///home/mehmet/Lambda/deploy/systemd/lambda-edge.service), [lambda-router.service](file:///home/mehmet/Lambda/deploy/systemd/lambda-router.service)
+Lambda cleanly separates orchestration, edge delivery, routing, and benchmarking into focused Go binaries:
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md), and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for deep technical details.
+- **Control Plane (`bin/master`):** Owns PostgreSQL schema migrations (`001`–`009`), gRPC mTLS Edge registration, task scheduling, advisory-lock leader election, `LISTEN/NOTIFY` cluster fanout, Prometheus Control metrics, and the Bearer/mTLS REST API.
+- **Edge Data Plane (`bin/slave`):** Terminates client HTTP/1.1, HTTP/2, HTTP/3 (QUIC), and optional RFC 8555 ACME TLS; executes Edge WAF + sharded rate limiting, RAM/Pebble caching, mTLS P2P Origin Shielding, origin circuit breaking, and Prometheus Edge `/metrics`.
+- **GeoDNS & L7 Router (`bin/router`):** Synchronizes live Edge state from `/api/v1/edges`, continuously probes `/_lambda/health` RTT, and directs client traffic using EDNS0 Client Subnet / Geo / Load scoring (`miekg/dns` + HTTP `redirect`/`proxy`).
+- **CDN Load & Origin Tool (`bin/cdnbench`):** Serves a built-in multi-asset mock Origin (`-serve-origin`) and executes HTTP/1.1, HTTP/2, and HTTP/3 (`quic-go`) benchmarks measuring throughput, P50/P95/P99 latency, and Origin offload ratios.
+
+---
+
+## Benchmarks & Performance
+
+- [Performance & Benchmark Report](docs/BENCHMARKS.md) — `106.6 ns/op` (`0 allocs`) `BrokerPublish`, `317.7 ns/op` ChaCha20-Poly1305 encryption, `392.9 ns/op` RAM cache lookup, and live 3-Edge local lab throughput (`8023.0 req/s` HTTP/2 Brotli / `5207.9 req/s` HTTP/3 QUIC Gzip in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); reproduced up to `8291.8 req/s` H2 / `5923.4 req/s` H3 with `99.87%` / `99.00%` cache hit ratios via `make cdn-lab`).
+- [Reproducible Local CDN Lab Script](scripts/run_cdn_lab.sh) · [Go Benchmark Suite](tests/benchmark)
+
+---
+
+## Key Capabilities
+
+- **mTLS & E2E Encrypted Control Plane (`cmd/master` & `internal/transport`):**
+  - Persistent bidirectional gRPC stream over TLS 1.3 mTLS enforcing certificate `CommonName`/SAN identity binding, timestamp skew guards, and graceful shutdown (`ShutdownCtx`).
+  - Optional 32-byte **ChaCha20-Poly1305** payload encryption (`-payload-key-file` / `-payload-key-hex`) with per-message random nonces and AAD authentication.
+  - Multi-Master HA via PostgreSQL advisory locks (`pg_advisory_unlock` safe step-down + follower auto-promotion) paired with `LISTEN/NOTIFY` + missed-event catch-up (`cluster_events`).
+  - Control/Metrics REST API secured by Bearer token (`-control-token-file`), optional HTTPS/mTLS (`-control-tls`, `-control-mtls`), and optional private/metadata origin rejection (`-block-private-origins`).
+- **High-Throughput Edge Data Plane (`cmd/slave`, `internal/edge`, `internal/proxy`, `internal/cache`):**
+  - Dual-stack **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC)** with `Alt-Svc` advertisement (honoring `-advertise-quic-addr`), dynamic Brotli/Gzip negotiation (`Vary: Accept-Encoding`), pooled writers/buffers, and bounded origin decompression.
+  - **Two-Tier Cache:** 64-shard RAM LRU paired with Pebble metadata/LRU/null-framed prefix index (`PurgeExact`, `PurgePrefix`), generation-isolated disk blobs, and startup orphan GC; large assets stream simultaneously to disk and client via pooled 32 KiB buffers (`PutStream`).
+  - **Correct HTTP Semantics:** `singleflight` miss collapse decoupled from first-caller cancellation, `HEAD` `Content-Length` preservation, `If-None-Match` (`304`), deduplicated background `stale-while-revalidate`, `Range` (`206 Partial Content`), query param normalization (`ignore_query_params`), custom `vary_headers`, cookie/path bypass rules, and `Set-Cookie` cache-leak protection (`strip_response_cookies`).
+  - **P2P Origin Shielding:** Deterministic FNV-32a `HashRing` lookup over mTLS (`/_lambda/peer`) with client `Vary` header forwarding (`X-Cache: PEER-HIT`).
+- **Edge Security, Resilience & Observability:**
+  - **Compiled RE2 WAF Engine (`waf.go`):** Inspects URI, request headers (`User-Agent`, `Referer`, `Cookie`, `X-Forwarded-Host`), and optional bodies against built-in signatures (`waf-sqli`, `waf-xss`, `waf-rce`, `waf-ssti`, `waf-path-traversal`, `waf-sensitive-path`, `waf-null-byte`, `waf-crlf`, `waf-scanner`, `waf-sqli-probe`) plus per-origin `custom_waf_rules`, anomaly scoring (`waf_score_threshold`), and `off` / `on` / `detect` modes.
+  - **Rate Limiting & IP Hygiene:** 64-shard lock-striped bounded LRU per-IP token buckets (`cluster_rate_limit_rps` auto-scaled across active edges), trusted-proxy right-to-left `X-Forwarded-For` parsing (`-trusted-proxies`), and DB-persisted IP/CIDR blocklists.
+  - **Circuit Breaker & SSRF Protection:** Per-origin passive circuit breaker (`503` + `X-Lambda-Circuit: open`, `X-Cache: STALE-ERROR` fallback) and optional socket-level `-block-private-origins` DNS-rebinding protection via [internal/netguard/ssrf.go](internal/netguard/ssrf.go).
+  - **Telemetry:** Prometheus `/metrics` exporters on both Master and Edge (`-edge-metrics-addr`) including circuit breaker counters/gauges and latency histograms, plus structured `log/slog` (`-log-format=json|text`).
+- **Geo/Latency DNS & L7 Router (`cmd/router` & `internal/routing`):**
+  - Geo-proximity and live RTT scoring over EDNS0 Client Subnet mappings (`-subnets`), regional hostnames, IP `A`/`AAAA`, and hostname `CNAME` DNS answers alongside L7 `redirect` and reverse-`proxy` modes.
+
+---
+
+## Architectural Topology
+
+<details>
+<summary>System Dataflow Overview</summary>
+
+```text
+                       ┌──────────────────────────────────┐
+                       │     PostgreSQL (HA / Replica)    │
+                       │ slaves, slave_peers, origins,    │
+                       │ tasks, security_bans, configs,   │
+                       │ masters, cluster_events          │
+                       └────────────────▲─────────────────┘
+                                        │ pgx + LISTEN/NOTIFY
+             ┌──────────────────────────┼──────────────────────────┐
+             ▼                                                     ▼
+┌─────────────────────────┐                           ┌─────────────────────────┐
+│    Master (Leader)      │◄────── ClusterBus ───────►│    Master (Follower)    │
+│  gRPC mTLS + HTTP/HTTPS │                           │  gRPC mTLS + HTTP/HTTPS │
+└────────────▲────────────┘                           └────────────▲────────────┘
+             │ Control Stream (TLS 1.3 mTLS + ChaCha20-Poly1305)   │
+    ┌────────┴──────────────────────┐                     ┌────────┴────────┐
+    ▼                               ▼                     ▼                 │
+┌───────────────────┐     ┌───────────────────┐   ┌───────────────────┐     │
+│   Edge Node TR    │◄mTLS│   Edge Node DE    │◄──│   Edge Node NL    │     │
+│ H1/H2/H3 + WAF/CB │ P2P │ H1/H2/H3 + WAF/CB │P2P│ H1/H2/H3 + WAF/CB │     │
+└─────────▲─────────┘     └─────────▲─────────┘   └─────────▲─────────┘     │
+          │                         │                       │               │
+          └─────────────────────────┼───────────────────────┘               │
+                                    │ Origin Fetch + Dialer SSRF Guard      │
+                             ┌──────▼──────┐                                │
+                             │   Origins   │                                │
+                             └─────────────┘                                │
+                                                                            │
+┌─────────────────────────┐                                                 │
+│   Router (cmd/router)   │───── GET /api/v1/edges (HTTP / HTTPS mTLS) ─────┘
+│  GeoDNS + L7 Redirect   │
+└───────────▲─────────────┘
+            │
+         Clients
+```
+
+</details>
+
+---
+
+## Prerequisites & Compilation
+
+### System Requirements
+- **Operating System:** Linux (`amd64` / `arm64`) recommended for production QUIC & BBR `sysctl` tuning
+- **Toolchain:** Go `1.26.0`+
+- **Control Plane Database:** PostgreSQL 16+ (default DSN port `5099`)
+- **Optional Tooling:** `docker` (for `make test-db` / `make cdn-lab` / container image), `openssl` (`./scripts/gen_certs.sh`), `protoc` (`make proto`)
+
+### Build Procedure
+
+```bash
+# Generate local mTLS CA and leaf certs into certs/
+make certs
+
+# Compile all 5 binaries into bin/
+make build
+
+# Build static hardened container binaries via multi-stage Dockerfile
+docker build -f deploy/Dockerfile -t lambda-cdn:local .
+```
+
+The build produces the following binaries under `bin/`:
+- `bin/master` — Control Plane server (gRPC mTLS, HA leader election, Control REST API, Prometheus `/metrics`)
+- `bin/slave` — Edge Data Plane + Control session node (`HTTP/1.1`, `HTTP/2`, `HTTP/3`, P2P shield, WAF, Pebble cache)
+- `bin/router` — Geo/Latency DNS (`miekg/dns`) and L7 `redirect`/`proxy` router
+- `bin/cdnbench` — Built-in mock Origin server (`-serve-origin`) and HTTP/1.1–2–3 CDN load generator
+- `bin/benchmark` — gRPC Control Plane connection & heartbeat stress client
+
+---
+
+## Usage Guide
+
+### 1) Control Plane Master (`master`)
+
+```bash
+./bin/master \
+  -addr :8443 \
+  -metrics-addr 127.0.0.1:9090 \
+  -cert certs/master.crt \
+  -key certs/master.key \
+  -ca certs/ca.crt \
+  -db-primary "postgres://lambda:lambda@127.0.0.1:5099/lambda?sslmode=disable" \
+  -control-token-file /etc/lambda/control-token \
+  -payload-key-file /etc/lambda/payload-key \
+  -control-tls \
+  -control-mtls \
+  -block-private-origins \
+  -log-format json
+```
+
+### 2) Distributed Edge Node (`slave`)
+
+Run on each PoP / Edge machine:
+
+```bash
+./bin/slave \
+  -master <MASTER_IP>:8443 \
+  -id edge-tr-01 \
+  -region tr \
+  -cert certs/edge-tr-01.crt \
+  -key certs/edge-tr-01.key \
+  -ca certs/ca.crt \
+  -payload-key-file /etc/lambda/payload-key \
+  -edge-addr :443 \
+  -edge-quic-addr :443 \
+  -edge-p2p-addr :9443 \
+  -edge-metrics-addr 127.0.0.1:9100 \
+  -advertise-edge-addr edge-tr.example.com:443 \
+  -advertise-quic-addr edge-tr.example.com:443 \
+  -advertise-p2p-addr 10.10.0.11:9443 \
+  -cache-dir /var/cache/lambda \
+  -cache-mem-mb 256 \
+  -cache-disk-mb 4096 \
+  -rate-limit-rps 200 \
+  -trusted-proxies 10.10.0.0/24 \
+  -waf=true \
+  -block-private-origins \
+  -log-format json
+```
+
+### 3) GeoDNS & L7 Router (`router`)
+
+```bash
+./bin/router \
+  -control https://<MASTER_IP>:9090 \
+  -control-token-file /etc/lambda/control-token \
+  -control-cert certs/router.crt \
+  -control-key certs/router.key \
+  -ca certs/ca.crt \
+  -http-addr :8080 \
+  -mode redirect \
+  -dns-addr :53 \
+  -domain cdn.example.com \
+  -subnets "10.1.0.0/16=tr,10.2.0.0/16=de" \
+  -log-format json
+```
+
+### 4) Production Docker Compose, Systemd & Kernel Tuning
+
+Ready-to-run production manifests live under [deploy/](deploy/):
+- [deploy/docker-compose.prod.yml](deploy/docker-compose.prod.yml) — Launches PostgreSQL (`:5099`), `master`, `edge`, and `router` with read-only secret mounts and health checks.
+- [deploy/Dockerfile](deploy/Dockerfile) — Multi-stage non-root Alpine image (`USER lambda`, `cap_net_bind_service=+ep` on `lambda-edge` and `lambda-router`).
+- [deploy/sysctl/99-lambda-cdn.conf](deploy/sysctl/99-lambda-cdn.conf) — Increases UDP socket buffers (`net.core.rmem_max = 7500000`) for HTTP/3 QUIC and enables BBR congestion control.
+- [deploy/systemd/lambda-master.service](deploy/systemd/lambda-master.service), [deploy/systemd/lambda-edge.service](deploy/systemd/lambda-edge.service), [deploy/systemd/lambda-router.service](deploy/systemd/lambda-router.service) — Hardened `systemd` service units.
+
+---
+
+## Subsystems & Package Map
+
+| Subsystem | Package / Binary | Responsibilities |
+| :--- | :--- | :--- |
+| **Control Master** | [`cmd/master`](cmd/master/main.go) | gRPC mTLS stream server, HA leader loop, REST + Prometheus endpoints (HTTP/HTTPS/mTLS) |
+| **Control REST API** | [`internal/controlhttp`](internal/controlhttp/server.go) | Bearer auth, `/api/v1/origins`, `/purge`, `/edges`, `/security/bans`, `/config`, SSRF gate |
+| **Storage & Bus** | [`internal/storage`](internal/storage/postgres.go) | Embedded migrations `001`–`009`, primary/replica PG, advisory locks, `LISTEN/NOTIFY` ClusterBus |
+| **Edge Runtime** | [`cmd/slave`](cmd/slave/main.go) · [`internal/edge`](internal/edge/runtime.go) | Control reconnect backoff, ACME bootstrap, dynamic `origin_sync`/`purge_cache`/`security_sync`/`config_sync` |
+| **Edge Proxy & Shield** | [`internal/proxy`](internal/proxy/edge.go) | HTTP/1.1 + H2 + H3 QUIC serving, Brotli/Gzip, mTLS `/_lambda/peer`, RE2 WAF, Circuit Breaker, Metrics |
+| **Two-Tier Cache** | [`internal/cache`](internal/cache/store.go) | 64-shard RAM LRU, Pebble metadata index, streaming disk blobs, HTTP `Vary`/SWR/cookie safety |
+| **SSRF Guard** | [`internal/netguard`](internal/netguard/ssrf.go) | Private/loopback/metadata IP validation + `net.Dialer.Control` DNS-rebinding protection |
+| **GeoDNS & L7 Router** | [`cmd/router`](cmd/router/main.go) · [`internal/routing`](internal/routing/router.go) | RTT probing, EDNS0/subnet region scoring, DNS `A`/`AAAA`/`CNAME`, L7 `redirect`/`proxy` |
+| **Security & Crypto** | [`internal/authentication`](internal/authentication/mtls.go) · [`internal/protocol`](internal/protocol) | mTLS identity extraction, RFC 8555 ACME manager, ChaCha20-Poly1305 payload codec |
+| **CDN Benchmark** | [`cmd/cdnbench`](cmd/cdnbench/main.go) | Multi-asset test origin (`-serve-origin`) & HTTP/1.1–2–3 edge benchmark CLI |
+
+---
+
+## Verification & Test Suites
+
+Run the full verification pipeline locally before committing or deploying:
+
+```bash
+# 1. Static analysis & build
+make vet
+make build
+
+# 2. Full unit, integration, and stress suites with Go race detector
+make test
+
+# 3. Live PostgreSQL storage, migrations, advisory-lock failover & ClusterBus LISTEN/NOTIFY tests
+make test-db
+
+# 4. Vulnerability scan (Go & dependencies)
+make vuln
+
+# 5. End-to-end 3-Edge CDN lab + HTTP/2 & HTTP/3 QUIC benchmarks
+make cdn-lab
+```
+
+---
+
+## Documentation
+
+| Area | Key Guides |
+| :--- | :--- |
+| **Architecture** | [System Architecture Overview](docs/ARCHITECTURE.md) · [Protobuf gRPC Contract](api/control/v1/control.proto) · [Shared Wire Types](pkg/protocol/cdn.go) |
+| **Protocol & HA** | [Control Plane & Edge Mesh Protocol](docs/PROTOCOL.md) · [Multi-Master Cluster Bus](internal/storage/cluster_bus.go) |
+| **Deployment** | [Production Docker Compose](deploy/docker-compose.prod.yml) · [Dockerfile](deploy/Dockerfile) · [QUIC/BBR Sysctl](deploy/sysctl/99-lambda-cdn.conf) · [Systemd Units](deploy/systemd) |
+| **Benchmarking** | [Performance & Benchmark Report](docs/BENCHMARKS.md) · [3-Edge Lab Harness](scripts/run_cdn_lab.sh) · [Go Micro-Benchmarks](tests/benchmark) |
+| **Security & CI** | [SSRF & Dialer Guard](internal/netguard/ssrf.go) · [RE2 WAF Engine](internal/proxy/waf.go) · [GitHub Quality Workflow](.github/workflows/quality.yml) |
+
+---
+
+## Security & Responsible Operation
+
+- Always run `cmd/master` behind `-control-token-file` and enable `-control-tls` / `-control-mtls` whenever the Control API crosses untrusted networks.
+- Enable `-block-private-origins` on both Master and Edge nodes when onboarding untrusted or multi-tenant Origin domains to prevent loopback, RFC 1918, ULA, and cloud metadata (`169.254.169.254`) SSRF and DNS-rebinding attacks.
+- Keep Edge private mTLS certificates separate from public TLS/ACME certificates (Lambda enforces ACME dynamic host validation so unauthorized SNI probes never fall back to cluster mTLS identity certs).
+
+---
+
+## Contributors
+
+- **Mehmet Okur** ([@Mehmet8-Dev](https://github.com/Mehmet8-Dev)) — Creator & Architect
