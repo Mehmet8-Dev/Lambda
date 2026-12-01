@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"os"
@@ -62,16 +63,11 @@ func main() {
 	flag.Parse()
 	telemetry.ConfigureLogger(*logFormat)
 
-	if *payloadKeyFile != "" {
-		if *payloadKeyHex != "" {
-			log.Fatal("use only one of payload-key-file and payload-key-hex")
-		}
-		raw, readErr := os.ReadFile(*payloadKeyFile)
-		if readErr != nil {
-			log.Fatalf("read payload key: %v", readErr)
-		}
-		*payloadKeyHex = strings.TrimSpace(string(raw))
+	resolvedKey, err := resolvePayloadKeyHex(*payloadKeyFile, *payloadKeyHex)
+	if err != nil {
+		log.Fatalf("payload key: %v", err)
 	}
+	*payloadKeyHex = resolvedKey
 	staticMap, err := transport.ParseStaticMap(*dnsStatic)
 	if err != nil {
 		log.Fatalf("dns static map: %v", err)
@@ -128,4 +124,22 @@ func main() {
 	if err := rt.Run(ctx); err != nil {
 		log.Fatalf("runtime exit: %v", err)
 	}
+}
+
+func resolvePayloadKeyHex(keyFile, keyHex string) (string, error) {
+	if keyFile == "" {
+		return strings.TrimSpace(keyHex), nil
+	}
+	if keyHex != "" {
+		return "", errors.New("use only one of payload-key-file and payload-key-hex")
+	}
+	raw, err := os.ReadFile(keyFile)
+	if err != nil {
+		return "", err
+	}
+	val := strings.TrimSpace(string(raw))
+	if val == "" {
+		return "", errors.New("payload key file is empty")
+	}
+	return val, nil
 }

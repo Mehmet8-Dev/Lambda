@@ -67,13 +67,7 @@ func main() {
 	if err := store.Migrate(ctx); err != nil {
 		log.Fatalf("storage migrate: %v", err)
 	}
-	if *masterID == "" {
-		host, hostErr := os.Hostname()
-		if hostErr != nil || host == "" {
-			host = "unknown"
-		}
-		*masterID = "master-" + host
-	}
+	*masterID = resolveMasterID(*masterID)
 	if err := store.UpsertMaster(ctx, *masterID, *addr, "online"); err != nil {
 		log.Fatalf("master registration: %v", err)
 	}
@@ -86,30 +80,20 @@ func main() {
 	}
 	defer func() { _ = store.ReleaseLeadership(context.Background(), *masterID) }()
 	defer func() { _ = store.SetMasterStatus(context.Background(), *masterID, "offline") }()
-	if *payloadKeyFile != "" {
-		if *payloadKeyHex != "" {
-			log.Fatal("use only one of payload-key-file and payload-key-hex")
-		}
-		raw, readErr := os.ReadFile(*payloadKeyFile)
-		if readErr != nil {
-			log.Fatalf("read payload key: %v", readErr)
-		}
-		*payloadKeyHex = strings.TrimSpace(string(raw))
+	resolvedKey, err := resolvePayloadKeyHex(*payloadKeyFile, *payloadKeyHex)
+	if err != nil {
+		log.Fatalf("payload key: %v", err)
 	}
-	payloadCodec, err := codec.NewPayloadCodecFromHex(*payloadKeyHex)
+	payloadCodec, err := codec.NewPayloadCodecFromHex(resolvedKey)
 	if err != nil {
 		log.Fatalf("payload codec: %v", err)
 	}
 	if *controlTokenFile == "" {
 		log.Fatal("control-token-file is required to enable the control API")
 	}
-	controlTokenRaw, err := os.ReadFile(*controlTokenFile)
+	controlToken, err := readSecretFile(*controlTokenFile, "control token file is empty")
 	if err != nil {
-		log.Fatalf("read control token: %v", err)
-	}
-	controlToken := strings.TrimSpace(string(controlTokenRaw))
-	if controlToken == "" {
-		log.Fatal("control token file is empty")
+		log.Fatalf("control token: %v", err)
 	}
 
 	broker := connection.NewBroker()
@@ -415,4 +399,37 @@ func buildControlServerTLSConfig(certFile, keyFile, caFile string, enableTLS, re
 		return nil, nil
 	}
 	return authentication.LoadEdgeServerTLSConfig(certFile, keyFile, caFile, requireMTLS)
+}
+
+func resolveMasterID(explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "unknown"
+	}
+	return "master-" + host
+}
+
+func readSecretFile(path, emptyErr string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	val := strings.TrimSpace(string(raw))
+	if val == "" {
+		return "", errors.New(emptyErr)
+	}
+	return val, nil
+}
+
+func resolvePayloadKeyHex(keyFile, keyHex string) (string, error) {
+	if keyFile == "" {
+		return strings.TrimSpace(keyHex), nil
+	}
+	if keyHex != "" {
+		return "", errors.New("use only one of payload-key-file and payload-key-hex")
+	}
+	return readSecretFile(keyFile, "payload key file is empty")
 }

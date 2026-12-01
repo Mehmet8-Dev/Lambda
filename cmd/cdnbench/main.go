@@ -208,6 +208,22 @@ func main() {
 }
 
 func runOriginServer(addr string) {
+	srv := &http.Server{Addr: addr, Handler: newOriginMux(), ReadHeaderTimeout: 5 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		log.Printf("[origin] listening on http://%s", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("origin serve: %v", err)
+		}
+	}()
+	<-ctx.Done()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutCtx)
+}
+
+func newOriginMux() http.Handler {
 	var totalHits atomic.Uint64
 	appJS := []byte(strings.Repeat("console.log('lambda-cdn-edge-asset');\n", 120))
 	styleCSS := []byte(strings.Repeat("body{font-family:sans-serif;color:#111;}\n", 100))
@@ -247,20 +263,7 @@ func runOriginServer(addr string) {
 			_, _ = fmt.Fprintf(w, "origin-ok:%s", r.URL.Path)
 		}
 	})
-
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		log.Printf("[origin] listening on http://%s", addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("origin serve: %v", err)
-		}
-	}()
-	<-ctx.Done()
-	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutCtx)
+	return mux
 }
 
 func fetchOriginHits(statsURL string) int64 {
