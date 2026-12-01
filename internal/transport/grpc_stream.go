@@ -19,9 +19,10 @@ import (
 
 type MasterStreamHandler struct {
 	v1.UnimplementedControlServiceServer
-	Broker *connection.Broker
-	Codec  *protocol.PayloadCodec
-	OnRecv func(slaveID, peerAddr string, env pkgproto.Envelope)
+	Broker      *connection.Broker
+	Codec       *protocol.PayloadCodec
+	ShutdownCtx context.Context
+	OnRecv      func(slaveID, peerAddr string, env pkgproto.Envelope)
 }
 
 func RegisterControlService(s *grpc.Server, h *MasterStreamHandler) {
@@ -80,14 +81,49 @@ func (h *MasterStreamHandler) Stream(stream v1.ControlService_StreamServer) erro
 		}
 	}()
 
-	for {
-		pbEnv, err := stream.Recv()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
+	type recvMsg struct {
+		pb  *v1.Envelope
+		err error
+	}
+	recvCh := make(chan recvMsg, 1)
+	go func() {
+		for {
+			pb, rErr := stream.Recv()
+			select {
+			case recvCh <- recvMsg{pb: pb, err: rErr}:
+			case <-stream.Context().Done():
+				return
 			}
-			return err
+			if rErr != nil {
+				return
+			}
 		}
+	}()
+
+	var shutdownDone <-chan struct{}
+	if h.ShutdownCtx != nil {
+		shutdownDone = h.ShutdownCtx.Done()
+	}
+
+	for {
+		var pbEnv *v1.Envelope
+		select {
+		case <-shutdownDone:
+			return nil
+		case <-stream.Context().Done():
+			return nil
+		case wErr := <-errCh:
+			return wErr
+		case msg := <-recvCh:
+			if msg.err != nil {
+				if errors.Is(msg.err, io.EOF) {
+					return nil
+				}
+				return msg.err
+			}
+			pbEnv = msg.pb
+		}
+
 		env := FromProto(pbEnv)
 		if env.SenderID != sess.ID {
 			return fmt.Errorf("sender identity %q does not match authenticated session %q", env.SenderID, sess.ID)
@@ -129,11 +165,6 @@ func (h *MasterStreamHandler) Stream(stream v1.ControlService_StreamServer) erro
 		}
 		if h.OnRecv != nil {
 			h.OnRecv(sess.ID, peerAddr, env)
-		}
-		select {
-		case wErr := <-errCh:
-			return wErr
-		default:
 		}
 	}
 }
@@ -218,6 +249,3 @@ func fromProtoType(t v1.MessageType) pkgproto.MessageType {
 		return ""
 	}
 }
-
-// Keep unused context import check clean if needed.
-var _ = context.Background

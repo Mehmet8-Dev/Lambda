@@ -240,8 +240,9 @@ func main() {
 	)
 
 	handler := &transport.MasterStreamHandler{
-		Broker: broker,
-		Codec:  payloadCodec,
+		Broker:      broker,
+		Codec:       payloadCodec,
+		ShutdownCtx: ctx,
 		OnRecv: func(slaveID, peerAddr string, env protocol.Envelope) {
 			switch env.Type {
 			case protocol.TypeRegister:
@@ -352,6 +353,17 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("[master] shutting down...")
-	_ = metricsSrv.Shutdown(context.Background())
-	grpcServer.GracefulStop()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = metricsSrv.Shutdown(shutCtx)
+	shutCancel()
+	stopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		grpcServer.Stop()
+	}
 }
