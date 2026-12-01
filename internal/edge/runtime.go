@@ -62,6 +62,7 @@ type Config struct {
 	CacheDiskBytes       int64
 	MaxFetchBytes        int64
 	BlockPrivateOrigins  bool
+	RegionAwareP2P       bool
 	Security             proxy.SecurityConfig
 }
 
@@ -221,6 +222,7 @@ func (r *Runtime) initEdgeServer() error {
 		P2PClientTLS:      p2pClientTLS,
 		MaxFetchBytes:       r.cfg.MaxFetchBytes,
 		BlockPrivateOrigins: r.cfg.BlockPrivateOrigins,
+		RegionAwareP2P:      r.cfg.RegionAwareP2P,
 		Security:            r.cfg.Security,
 	}, cs)
 	return nil

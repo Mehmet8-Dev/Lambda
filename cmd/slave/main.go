@@ -67,6 +67,7 @@ func main() {
 	trustedProxies := flag.String("trusted-proxies", "", "comma-separated CIDR/IP allowlist of proxies permitted to forward client IP headers")
 	enableWAF := flag.Bool("waf", true, "enable lightweight Edge WAF rules when -edge-addr is active")
 	blockPrivateOrigins := flag.Bool("block-private-origins", false, "block Origin fetches resolving to private, loopback, or metadata IPs at connect time")
+	regionAwareP2P := flag.Bool("region-aware-p2p", false, "prefer same-region peers for P2P Origin Shield before cross-region fallback")
 	logFormat := flag.String("log-format", "text", "log format: text or json")
 	flag.Parse()
 	telemetry.ConfigureLogger(*logFormat)
@@ -168,6 +169,7 @@ func main() {
 		CacheDiskBytes:      (*cacheDiskMB) << 20,
 		MaxFetchBytes:       (*maxObjectMB) << 20,
 		BlockPrivateOrigins: *blockPrivateOrigins,
+		RegionAwareP2P:      *regionAwareP2P,
 		Security: proxy.SecurityConfig{
 			RateLimitRPS:      *rateLimitRPS,
 			RateLimitBurst:    *rateLimitBurst,

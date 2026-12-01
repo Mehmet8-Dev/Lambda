@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ type EdgeConfig struct {
 	P2PClientTLS      *tls.Config
 	Security            SecurityConfig
 	BlockPrivateOrigins bool
+	RegionAwareP2P      bool
 	MaxFetchBytes       int64
 	OriginTimeout       time.Duration
 	PeerTimeout         time.Duration
@@ -68,9 +70,11 @@ type EdgeServer struct {
 	originMu sync.RWMutex
 	origins  map[string]protocol.OriginRule
 
-	peerMu   sync.RWMutex
-	peerMap  map[string]storage.PeerRecord
-	hashRing *scheduler.HashRing
+	peerMu          sync.RWMutex
+	peerMap         map[string]storage.PeerRecord
+	hashRing        *scheduler.HashRing
+	regionRing      *scheduler.HashRing
+	regionPeerCount int
 
 	originClient *http.Client
 	p2pClient    *http.Client
@@ -100,6 +104,9 @@ type EdgeServer struct {
 	originBytes atomic.Uint64
 	activeConns atomic.Int64
 	draining    atomic.Bool
+
+	blockedIPMu   sync.Mutex
+	blockedIPHits map[string]uint64
 
 	// Request duration histogram buckets (<=5ms, <=10ms, <=50ms, <=100ms, <=500ms, <=1s, +Inf)
 	latBuckets [7]atomic.Uint64
@@ -408,24 +415,86 @@ func (e *EdgeServer) IsDraining() bool {
 	return e.draining.Load()
 }
 
+func (e *EdgeServer) recordBlockedIP(ip string) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	e.blockedIPMu.Lock()
+	if e.blockedIPHits == nil {
+		e.blockedIPHits = make(map[string]uint64, 16)
+	}
+	if _, ok := e.blockedIPHits[ip]; !ok && len(e.blockedIPHits) >= 64 {
+		// Evict lowest-hit entry to keep map strictly bounded.
+		var minK string
+		var minV uint64
+		first := true
+		for k, v := range e.blockedIPHits {
+			if first || v < minV {
+				minK, minV, first = k, v, false
+			}
+		}
+		if minK != "" {
+			delete(e.blockedIPHits, minK)
+		}
+	}
+	e.blockedIPHits[ip]++
+	e.blockedIPMu.Unlock()
+}
+
+func (e *EdgeServer) topBlockedIPs(limit int) []string {
+	e.blockedIPMu.Lock()
+	if len(e.blockedIPHits) == 0 {
+		e.blockedIPMu.Unlock()
+		return nil
+	}
+	type kv struct {
+		ip   string
+		hits uint64
+	}
+	items := make([]kv, 0, len(e.blockedIPHits))
+	for k, v := range e.blockedIPHits {
+		items = append(items, kv{ip: k, hits: v})
+	}
+	e.blockedIPMu.Unlock()
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].hits != items[j].hits {
+			return items[i].hits > items[j].hits
+		}
+		return items[i].ip < items[j].ip
+	})
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = fmt.Sprintf("%s (%d)", it.ip, it.hits)
+	}
+	return out
+}
+
 func (e *EdgeServer) Telemetry() protocol.EdgeTelemetry {
 	st := e.cache.Stats()
 	return protocol.EdgeTelemetry{
-		Region:       e.cfg.Region,
-		HTTPAddr:     e.HTTPAddr(),
-		QUICAddr:     e.QUICAddr(),
-		P2PAddr:      e.P2PAddr(),
-		CacheHits:    e.cacheHits.Load(),
-		CacheMisses:  e.cacheMisses.Load(),
-		PeerHits:     e.peerHits.Load(),
-		RateLimited:  e.rateLimited.Load(),
-		WAFBlocked:   e.wafBlocked.Load(),
-		BytesServed:  e.bytesServed.Load(),
-		OriginBytes:  e.originBytes.Load(),
-		ActiveConns:  e.activeConns.Load(),
-		CacheObjects: int64(st.MemoryObjects + st.DiskObjects),
-		CacheBytes:   st.MemoryBytes + st.DiskBytes,
-		Draining:     e.draining.Load(),
+		Region:        e.cfg.Region,
+		HTTPAddr:      e.HTTPAddr(),
+		QUICAddr:      e.QUICAddr(),
+		P2PAddr:       e.P2PAddr(),
+		CacheHits:     e.cacheHits.Load(),
+		CacheMisses:   e.cacheMisses.Load(),
+		PeerHits:      e.peerHits.Load(),
+		RateLimited:   e.rateLimited.Load(),
+		WAFBlocked:    e.wafBlocked.Load(),
+		BytesServed:   e.bytesServed.Load(),
+		OriginBytes:   e.originBytes.Load(),
+		ActiveConns:   e.activeConns.Load(),
+		CacheObjects:  int64(st.MemoryObjects + st.DiskObjects),
+		CacheBytes:    st.MemoryBytes + st.DiskBytes,
+		Draining:      e.draining.Load(),
+		OpenCircuits:  e.breakers.OpenOriginsCount(),
+		CircuitTrips:  e.breakers.Trips(),
+		TopBlockedIPs: e.topBlockedIPs(5),
 	}
 }
 
@@ -490,6 +559,7 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	secRes := e.guard.InspectWithRule(r, rulePtr)
 	if !secRes.Allowed {
+		e.recordBlockedIP(e.guard.extractClientIP(r))
 		if secRes.StatusCode == http.StatusTooManyRequests {
 			e.rateLimited.Add(1)
 			cw.Header().Set("Retry-After", "1")
