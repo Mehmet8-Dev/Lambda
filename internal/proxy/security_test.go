@@ -167,3 +167,37 @@ func TestTrustedProxyRightToLeftXFFPreventsSpoofing(t *testing.T) {
 		t.Fatalf("expected clean client behind trusted proxy to pass, got %+v", res)
 	}
 }
+
+func TestWAFEvasionNormalization(t *testing.T) {
+	guard := NewSecurityGuard(SecurityConfig{EnableWAF: true})
+	rule := &protocol.OriginRule{Host: "app.example.local", WAFInspectBody: true}
+
+	evasions := []struct {
+		name   string
+		method string
+		target string
+		body   string
+		want   string
+	}{
+		{"double encoded traversal", http.MethodGet, "/files/%252e%252e%252fetc/passwd", "", "waf-path-traversal"},
+		{"sql inline comment bypass", http.MethodGet, "/items?q=1+union/**/select+password", "", "waf-sqli"},
+		{"crlf injection in query", http.MethodGet, "/items?q=ok%0d%0aSet-Cookie:%20admin=1", "", "waf-crlf"},
+		{"json unicode xss in body", http.MethodPost, "/api/comment", `{"html":"\u003cscript\u003ealert(1)\u003c/script\u003e"}`, "waf-xss"},
+		{"pg_sleep sqli in body", http.MethodPost, "/api/login", `{"u":"x","p":"';pg_sleep(5)--"}`, "waf-sqli"},
+	}
+
+	for _, tc := range evasions {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(tc.method, "https://app.example.local"+tc.target, bodyReader)
+			req.RemoteAddr = "192.0.2.50:1234"
+			res := guard.InspectWithRule(req, rule)
+			if res.Allowed || res.RuleID != tc.want {
+				t.Fatalf("expected %s block, got %+v", tc.want, res)
+			}
+		})
+	}
+}

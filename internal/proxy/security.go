@@ -252,16 +252,13 @@ func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled m
 		}
 	}
 
-	rawLower := strings.ToLower(rawURI)
-	decoded := rawLower
-	if u, err := url.PathUnescape(rawLower); err == nil {
-		decoded = u
+	uriSamples := buildWAFSamples(rawURI)
+	for _, s := range uriSamples {
+		if !isDisabled("waf-crlf") && (strings.ContainsRune(s, '\r') || strings.ContainsRune(s, '\n')) {
+			return "waf-crlf", http.StatusForbidden, false
+		}
 	}
-	if q, err := url.QueryUnescape(decoded); err == nil {
-		decoded = q
-	}
-
-	if ruleID, ok := matchPayloadPatterns([]string{rawLower, decoded}, isDisabled); !ok {
+	if ruleID, ok := matchPayloadPatterns(uriSamples, isDisabled); !ok {
 		return ruleID, http.StatusForbidden, false
 	}
 
@@ -276,17 +273,80 @@ func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled m
 				Reader: io.MultiReader(bytes.NewReader(peek), origBody),
 				Closer: origBody,
 			}
-			bodyLower := strings.ToLower(string(peek))
-			bodyDecoded := bodyLower
-			if q, err := url.QueryUnescape(bodyLower); err == nil {
-				bodyDecoded = q
-			}
-			if ruleID, ok := matchPayloadPatterns([]string{bodyLower, bodyDecoded}, isDisabled); !ok {
+			if ruleID, ok := matchPayloadPatterns(buildWAFSamples(string(peek)), isDisabled); !ok {
 				return ruleID, http.StatusForbidden, false
 			}
 		}
 	}
 	return "", 0, true
+}
+
+var wafEscapeReplacer = strings.NewReplacer(
+	`\u003c`, "<",
+	`\u003e`, ">",
+	`\u0027`, "'",
+	`\u0022`, `"`,
+	`\u002f`, "/",
+	`\u005c`, `\`,
+	`\x3c`, "<",
+	`\x3e`, ">",
+	`\x27`, "'",
+	`\x22`, `"`,
+	`\x00`, "\x00",
+)
+
+func buildWAFSamples(raw string) []string {
+	rawLower := strings.ToLower(raw)
+	decoded := rawLower
+	for i := 0; i < 2; i++ {
+		next := decoded
+		if u, err := url.PathUnescape(next); err == nil {
+			next = u
+		}
+		if q, err := url.QueryUnescape(next); err == nil {
+			next = q
+		}
+		if next == decoded {
+			break
+		}
+		decoded = next
+	}
+	norm := normalizeWAFText(wafEscapeReplacer.Replace(decoded))
+	if norm == decoded && decoded == rawLower {
+		return []string{rawLower}
+	}
+	return []string{rawLower, decoded, norm}
+}
+
+func normalizeWAFText(s string) string {
+	// Strip inline SQL comments (e.g. UNION/**/SELECT) and collapse whitespace to a single space.
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	for i := 0; i < len(s); i++ {
+		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+			end := strings.Index(s[i+2:], "*/")
+			if end >= 0 {
+				i += 2 + end + 1
+				if !inSpace {
+					b.WriteByte(' ')
+					inSpace = true
+				}
+				continue
+			}
+		}
+		switch s[i] {
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+		default:
+			b.WriteByte(s[i])
+			inSpace = false
+		}
+	}
+	return b.String()
 }
 
 func matchPayloadPatterns(samples []string, isDisabled func(string) bool) (string, bool) {
@@ -295,20 +355,27 @@ func matchPayloadPatterns(samples []string, isDisabled func(string) bool) (strin
 			return "waf-null-byte", false
 		}
 		if !isDisabled("waf-path-traversal") && (strings.Contains(s, "../") || strings.Contains(s, `..\`) ||
-			strings.Contains(s, "%2e%2e/") || strings.Contains(s, "%2e%2e%2f") || strings.Contains(s, "%2e%2e%5c")) {
+			strings.HasSuffix(s, "/..") || strings.Contains(s, "%2e%2e/") ||
+			strings.Contains(s, "%2e%2e%2f") || strings.Contains(s, "%2e%2e%5c")) {
 			return "waf-path-traversal", false
 		}
-		if !isDisabled("waf-sensitive-path") && (strings.Contains(s, "/etc/passwd") || strings.Contains(s, "/.git/config") ||
+		if !isDisabled("waf-sensitive-path") && (strings.Contains(s, "/etc/passwd") || strings.Contains(s, "/etc/shadow") ||
+			strings.Contains(s, "/.git/config") || strings.Contains(s, "/.git/head") ||
+			strings.Contains(s, "/.aws/credentials") ||
 			strings.HasSuffix(s, "/.env") || strings.Contains(s, "/.env?")) {
 			return "waf-sensitive-path", false
 		}
 		if !isDisabled("waf-xss") && (strings.Contains(s, "<script") || strings.Contains(s, "javascript:") ||
-			strings.Contains(s, "onerror=") || strings.Contains(s, "onload=")) {
+			strings.Contains(s, "onerror=") || strings.Contains(s, "onload=") ||
+			strings.Contains(s, "onmouseover=") || strings.Contains(s, "<iframe") ||
+			strings.Contains(s, "<svg/onload")) {
 			return "waf-xss", false
 		}
 		if !isDisabled("waf-sqli") && (strings.Contains(s, "union select") || strings.Contains(s, "union all select") ||
 			strings.Contains(s, "' or '1'='1") || strings.Contains(s, "' or 1=1") ||
-			strings.Contains(s, "benchmark(") || strings.Contains(s, "sleep(")) {
+			strings.Contains(s, `" or "1"="1`) || strings.Contains(s, `" or 1=1`) ||
+			strings.Contains(s, "benchmark(") || strings.Contains(s, "sleep(") ||
+			strings.Contains(s, "pg_sleep(") || strings.Contains(s, "waitfor delay")) {
 			return "waf-sqli", false
 		}
 	}
