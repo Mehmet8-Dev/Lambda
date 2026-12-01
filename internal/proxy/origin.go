@@ -1,0 +1,347 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/Mehmet8-Dev/Lambda/internal/cache"
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
+)
+
+type fetchedObject struct {
+	entry         cache.Entry
+	body          []byte
+	open          func() (io.ReadSeekCloser, error)
+	streamedDisk  bool
+	alreadyServed bool
+	cacheable     bool
+	notModified   bool
+	headers       http.Header
+	ttl           time.Duration
+	swr           time.Duration
+}
+
+var hopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Proxy-Connection":    {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailers":            {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+}
+
+type countingReader struct {
+	r       io.Reader
+	counter *atomic.Uint64
+}
+
+func (cr *countingReader) Read(p []byte) (int, error) {
+	n, err := cr.r.Read(p)
+	if n > 0 && cr.counter != nil {
+		cr.counter.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (e *EdgeServer) fetchFromOrigin(
+	ctx context.Context,
+	rule protocol.OriginRule,
+	method, host, pathAndQuery, targetEncoding, varySig, ifNoneMatch string,
+	clientHeaders http.Header,
+	teeWriter http.ResponseWriter,
+	edgeHeaders http.Header,
+) (fetchedObject, error) {
+	base, err := url.Parse(rule.OriginURL)
+	if err != nil {
+		return fetchedObject{}, fmt.Errorf("invalid origin url %q: %w", rule.OriginURL, err)
+	}
+	rel, err := url.ParseRequestURI(pathAndQuery)
+	if err != nil {
+		return fetchedObject{}, fmt.Errorf("invalid request uri %q: %w", pathAndQuery, err)
+	}
+	targetURL := base.ResolveReference(rel)
+
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), nil)
+	if err != nil {
+		return fetchedObject{}, err
+	}
+	req.Host = host
+	// Forward configured Vary headers so Origin renders the requested variant.
+	for _, hName := range rule.VaryHeaders {
+		for _, part := range strings.Split(hName, ",") {
+			part = http.CanonicalHeaderKey(strings.TrimSpace(part))
+			if part == "" || part == "Accept-Encoding" {
+				continue
+			}
+			for _, v := range clientHeaders.Values(part) {
+				req.Header.Add(part, v)
+			}
+		}
+	}
+	// Request uncompressed from origin so the edge can control encoding variants consistently.
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("X-Forwarded-Host", host)
+	req.Header.Set("Via", "1.1 lambda-edge-"+e.cfg.ID)
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
+
+	resp, err := e.originClient.Do(req)
+	if err != nil {
+		return fetchedObject{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		ttl, swr, _ := cache.IsCacheable(method, http.StatusOK, http.Header{}, resp.Header, rule)
+		if ttl == 0 && rule.DefaultTTLSeconds > 0 {
+			ttl = time.Duration(rule.DefaultTTLSeconds) * time.Second
+		}
+		return fetchedObject{
+			notModified: true,
+			headers:     sanitizeHeaders(resp.Header),
+			ttl:         ttl,
+			swr:         swr,
+		}, nil
+	}
+
+	limit := e.cfg.MaxFetchBytes
+	if rule.MaxObjectBytes > 0 && rule.MaxObjectBytes < limit {
+		limit = rule.MaxObjectBytes
+	}
+
+	memThreshold := e.cache.MaxMemoryObjectBytes()
+	if memThreshold <= 0 {
+		memThreshold = 1 << 20
+	}
+
+	ttl, swr, cacheable := cache.IsCacheable(method, resp.StatusCode, http.Header{}, resp.Header, rule)
+	now := time.Now()
+	var staleUntil time.Time
+	if swr > 0 {
+		staleUntil = now.Add(ttl + swr)
+	}
+
+	// Probe up to memThreshold+1 bytes to distinguish small RAM-cacheable objects
+	// from large multi-MB/multi-GB streams without buffering large bodies in RAM.
+	probeLimit := memThreshold + 1
+	if limit < probeLimit {
+		probeLimit = limit + 1
+	}
+	prefix, err := io.ReadAll(io.LimitReader(resp.Body, probeLimit))
+	if err != nil {
+		return fetchedObject{}, err
+	}
+	e.originBytes.Add(uint64(len(prefix)))
+
+	if int64(len(prefix)) <= memThreshold {
+		if int64(len(prefix)) > limit {
+			return fetchedObject{}, cache.ErrObjectTooLarge
+		}
+		rawEncoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+		rawBody := prefix
+		if rawEncoding != "" && rawEncoding != "identity" {
+			rawBody, _ = decompressIfNeeded(rawEncoding, rawBody)
+		}
+		headers := sanitizeHeaders(resp.Header)
+		headers.Del("Content-Encoding")
+		headers.Del("Content-Length")
+		if cacheable && rule.StripResponseCookies {
+			headers.Del("Set-Cookie")
+		}
+
+		contentType := headers.Get("Content-Type")
+		outBody, finalEnc, compressed := compressBody(targetEncoding, contentType, rawBody)
+		storedEnc := "identity"
+		if compressed {
+			headers.Set("Content-Encoding", finalEnc)
+			appendVary(headers, "Accept-Encoding")
+			storedEnc = finalEnc
+		}
+		entry := cache.Entry{
+			Key:        cache.BuildKeyWithVary(method, host, pathAndQuery, storedEnc, varySig),
+			Host:       host,
+			Path:       pathAndQuery,
+			Encoding:   storedEnc,
+			StatusCode: resp.StatusCode,
+			Headers:    headers,
+			ETag:       headers.Get("ETag"),
+			Size:       int64(len(outBody)),
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(ttl),
+			StaleUntil: staleUntil,
+		}
+		return fetchedObject{
+			entry:     entry,
+			body:      outBody,
+			cacheable: cacheable,
+			ttl:       ttl,
+			swr:       swr,
+		}, nil
+	}
+
+	// Large object (> memThreshold): stream directly to disk (and optionally tee
+	// straight to the caller) using a 32 KiB buffer so RAM stays flat even at GB scale.
+	headers := sanitizeHeaders(resp.Header)
+	headers.Del("Content-Length")
+	if cacheable && rule.StripResponseCookies {
+		headers.Del("Set-Cookie")
+	}
+	if resp.ContentLength > limit {
+		return fetchedObject{}, cache.ErrObjectTooLarge
+	}
+
+	remainingLimit := limit - int64(len(prefix))
+	fullReader := io.MultiReader(
+		bytes.NewReader(prefix),
+		&countingReader{r: resp.Body, counter: &e.originBytes},
+	)
+
+	entry := cache.Entry{
+		Key:        cache.BuildKeyWithVary(method, host, pathAndQuery, "identity", varySig),
+		Host:       host,
+		Path:       pathAndQuery,
+		Encoding:   "identity",
+		StatusCode: resp.StatusCode,
+		Headers:    headers,
+		ETag:       headers.Get("ETag"),
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(ttl),
+		StaleUntil: staleUntil,
+	}
+
+	var tee io.Writer
+	alreadyServed := false
+	if teeWriter != nil {
+		dst := teeWriter.Header()
+		for k, vals := range edgeHeaders {
+			dst[k] = append([]string(nil), vals...)
+		}
+		for k, vals := range headers {
+			dst[k] = append([]string(nil), vals...)
+		}
+		if cacheable {
+			dst.Set("X-Cache", "MISS")
+		} else {
+			dst.Set("X-Cache", "BYPASS")
+		}
+		dst.Set("X-Cache-Tier", "disk-stream")
+		if resp.ContentLength > 0 {
+			dst.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+		}
+		teeWriter.WriteHeader(resp.StatusCode)
+		tee = teeWriter
+		alreadyServed = true
+	}
+
+	if cacheable && e.cache.HasDiskTier() {
+		savedEntry, openFn, err := e.cache.PutStream(entry, fullReader, limit, tee)
+		if err != nil {
+			return fetchedObject{}, err
+		}
+		return fetchedObject{
+			entry:         savedEntry,
+			open:          openFn,
+			streamedDisk:  true,
+			alreadyServed: alreadyServed,
+			cacheable:     true,
+			ttl:           ttl,
+			swr:           swr,
+		}, nil
+	}
+
+	// Uncacheable large stream (or no disk tier): stream directly to teeWriter.
+	if tee != nil {
+		buf := make([]byte, 32*1024)
+		_, copyErr := io.CopyBuffer(tee, io.LimitReader(fullReader, remainingLimit+int64(len(prefix))+1), buf)
+		if copyErr != nil {
+			return fetchedObject{}, copyErr
+		}
+	}
+	return fetchedObject{
+		entry:         entry,
+		alreadyServed: alreadyServed,
+		cacheable:     false,
+		ttl:           ttl,
+		swr:           swr,
+	}, nil
+}
+
+func (e *EdgeServer) forwardBypass(w http.ResponseWriter, r *http.Request, rule protocol.OriginRule, reason string) {
+	base, err := url.Parse(rule.OriginURL)
+	if err != nil {
+		http.Error(w, "invalid origin url", http.StatusBadGateway)
+		return
+	}
+	targetURL := base.ResolveReference(r.URL)
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), r.Body)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	for k, vals := range r.Header {
+		if _, hop := hopByHopHeaders[http.CanonicalHeaderKey(k)]; hop {
+			continue
+		}
+		for _, v := range vals {
+			outReq.Header.Add(k, v)
+		}
+	}
+	outReq.Header.Set("X-Forwarded-Host", r.Host)
+	outReq.Header.Set("Via", "1.1 lambda-edge-"+e.cfg.ID)
+
+	resp, err := e.originClient.Do(outReq)
+	if err != nil {
+		http.Error(w, "origin unreachable: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	dst := w.Header()
+	for k, vals := range sanitizeHeaders(resp.Header) {
+		dst[k] = vals
+	}
+	dst.Set("X-Cache", "BYPASS")
+	if reason != "" {
+		dst.Set("X-Cache-Bypass-Reason", reason)
+	}
+	w.WriteHeader(resp.StatusCode)
+	buf := make([]byte, 32*1024)
+	n, _ := io.CopyBuffer(w, resp.Body, buf)
+	e.originBytes.Add(uint64(n))
+}
+
+func sanitizeHeaders(src http.Header) http.Header {
+	dst := make(http.Header, len(src))
+	for k, vals := range src {
+		ck := http.CanonicalHeaderKey(k)
+		if _, hop := hopByHopHeaders[ck]; hop {
+			continue
+		}
+		dst[ck] = append([]string(nil), vals...)
+	}
+	return dst
+}
+
+func appendVary(h http.Header, val string) {
+	existing := h.Values("Vary")
+	for _, v := range existing {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), val) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", val)
+}
