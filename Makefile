@@ -1,4 +1,4 @@
-.PHONY: test vet vuln proto certs build run-master run-slave bench
+.PHONY: test vet vuln proto certs build run-master run-slave bench cdn-lab
 
 test:
 	go test -race -count=1 ./...
@@ -19,6 +19,8 @@ build:
 	mkdir -p bin
 	go build -o bin/master ./cmd/master
 	go build -o bin/slave ./cmd/slave
+	go build -o bin/router ./cmd/router
+	go build -o bin/cdnbench ./cmd/cdnbench
 	go build -o bin/benchmark ./cmd/benchmark
 
 run-master:
@@ -29,3 +31,6 @@ run-slave:
 
 bench:
 	go run ./cmd/benchmark -conns 100 -msgs 10
+
+cdn-lab:
+	./scripts/run_cdn_lab.sh

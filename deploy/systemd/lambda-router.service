@@ -1,0 +1,25 @@
+[Unit]
+Description=Lambda CDN Routing Engine (Geo/Latency DNS + L7 HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lambda
+Group=lambda
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/lambda-router \
+  -control=http://127.0.0.1:9090 \
+  -control-token-file=/etc/lambda/secrets/control-token \
+  -http-addr=0.0.0.0:8080 \
+  -mode=redirect \
+  -dns-addr=0.0.0.0:53 \
+  -domain=cdn.example.com \
+  -ca=/etc/lambda/certs/ca.crt
+Restart=always
+RestartSec=2s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

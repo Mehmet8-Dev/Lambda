@@ -1,0 +1,39 @@
+[Unit]
+Description=Lambda CDN Edge Data Plane Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lambda
+Group=lambda
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/lambda-edge \
+  -master=control.example.com:8443 \
+  -id=edge-eu-01 \
+  -region=eu \
+  -cert=/etc/lambda/certs/edge.crt \
+  -key=/etc/lambda/certs/edge.key \
+  -ca=/etc/lambda/certs/ca.crt \
+  -payload-key-file=/etc/lambda/secrets/payload-key \
+  -edge-addr=0.0.0.0:443 \
+  -edge-quic-addr=0.0.0.0:443 \
+  -edge-p2p-addr=0.0.0.0:9443 \
+  -advertise-edge-addr=203.0.113.10:443 \
+  -advertise-quic-addr=203.0.113.10:443 \
+  -advertise-p2p-addr=203.0.113.10:9443 \
+  -acme-email=ops@example.com \
+  -acme-cache-dir=/var/lib/lambda/acme \
+  -acme-http-addr=0.0.0.0:80 \
+  -cache-dir=/var/cache/lambda \
+  -cache-mem-mb=512 \
+  -cache-disk-mb=10240 \
+  -rate-limit-rps=500 \
+  -waf=true
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

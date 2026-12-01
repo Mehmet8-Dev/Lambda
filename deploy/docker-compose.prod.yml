@@ -1,0 +1,102 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: lambda
+      POSTGRES_PASSWORD: ${LAMBDA_DB_PASSWORD:-change-me-in-prod}
+      POSTGRES_DB: lambda
+    ports:
+      - "127.0.0.1:5199:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lambda -d lambda"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  master:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    entrypoint: ["/usr/local/bin/lambda-master"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - -addr=:8443
+      - -metrics-addr=0.0.0.0:9090
+      - -cert=/run/secrets/master.crt
+      - -key=/run/secrets/master.key
+      - -ca=/run/secrets/ca.crt
+      - -db-primary=postgres://lambda:${LAMBDA_DB_PASSWORD:-change-me-in-prod}@postgres:5432/lambda?sslmode=disable
+      - -control-token-file=/run/secrets/control-token
+      - -payload-key-file=/run/secrets/payload-key
+    ports:
+      - "8443:8443"
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./secrets:/run/secrets:ro
+
+  edge:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    entrypoint: ["/usr/local/bin/lambda-edge"]
+    restart: unless-stopped
+    depends_on:
+      - master
+    command:
+      - -master=master:8443
+      - -id=${EDGE_ID:-edge-01}
+      - -region=${EDGE_REGION:-eu}
+      - -cert=/run/secrets/edge.crt
+      - -key=/run/secrets/edge.key
+      - -ca=/run/secrets/ca.crt
+      - -payload-key-file=/run/secrets/payload-key
+      - -edge-addr=:443
+      - -edge-quic-addr=:443
+      - -edge-p2p-addr=:9443
+      - -advertise-edge-addr=${PUBLIC_EDGE_ADDR:-127.0.0.1:443}
+      - -advertise-quic-addr=${PUBLIC_EDGE_ADDR:-127.0.0.1:443}
+      - -advertise-p2p-addr=${PUBLIC_P2P_ADDR:-127.0.0.1:9443}
+      - -cache-dir=/var/cache/lambda
+      - -cache-mem-mb=256
+      - -cache-disk-mb=4096
+      - -rate-limit-rps=200
+      - -waf=true
+    ports:
+      - "443:443/tcp"
+      - "443:443/udp"
+      - "9443:9443/tcp"
+    volumes:
+      - ./secrets:/run/secrets:ro
+      - edgecache:/var/cache/lambda
+
+  router:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    entrypoint: ["/usr/local/bin/lambda-router"]
+    restart: unless-stopped
+    depends_on:
+      - master
+    command:
+      - -control=http://master:9090
+      - -control-token-file=/run/secrets/control-token
+      - -http-addr=:8080
+      - -mode=redirect
+      - -dns-addr=:1053
+      - -domain=${CDN_DOMAIN:-cdn.example.com}
+      - -ca=/run/secrets/ca.crt
+    ports:
+      - "8080:8080/tcp"
+      - "1053:1053/udp"
+    volumes:
+      - ./secrets:/run/secrets:ro
+
+volumes:
+  pgdata:
+  edgecache:

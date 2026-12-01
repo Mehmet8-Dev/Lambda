@@ -1,0 +1,24 @@
+[Unit]
+Description=Lambda CDN Control Plane (Master)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lambda
+Group=lambda
+ExecStart=/usr/local/bin/lambda-master \
+  -addr=:8443 \
+  -metrics-addr=127.0.0.1:9090 \
+  -cert=/etc/lambda/certs/master.crt \
+  -key=/etc/lambda/certs/master.key \
+  -ca=/etc/lambda/certs/ca.crt \
+  -db-primary=postgres://lambda:password@127.0.0.1:5099/lambda?sslmode=require \
+  -control-token-file=/etc/lambda/secrets/control-token \
+  -payload-key-file=/etc/lambda/secrets/payload-key
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
