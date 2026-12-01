@@ -256,7 +256,8 @@ func (d *diskPebbleStore) PurgeHostPath(host, pathPrefix string, exact bool) []s
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	prefix := hostIndexPrefix(host, pathPrefix)
+	normHost := strings.ToLower(strings.TrimSpace(host))
+	prefix := hostIndexPrefix(normHost, pathPrefix)
 	iter, err := d.db.NewIter(&pebble.IterOptions{
 		LowerBound: prefix,
 		UpperBound: prefixUpper(prefix),
@@ -264,18 +265,18 @@ func (d *diskPebbleStore) PurgeHostPath(host, pathPrefix string, exact bool) []s
 	if err != nil {
 		return nil
 	}
+	hostHeaderLen := len("h\x00") + len(normHost) + 1
 	var keys []string
 	for iter.First(); iter.Valid(); iter.Next() {
 		raw := string(iter.Key())
-		// Format: h|<host>|<path>|<cacheKey>
-		parts := strings.SplitN(raw, "|", 4)
-		if len(parts) != 4 {
+		if len(raw) <= hostHeaderLen+65 {
 			continue
 		}
-		if exact && parts[2] != pathPrefix {
+		entryPath := raw[hostHeaderLen : len(raw)-65]
+		if exact && entryPath != pathPrefix {
 			continue
 		}
-		keys = append(keys, parts[3])
+		keys = append(keys, string(iter.Value()))
 	}
 	_ = iter.Close()
 
@@ -319,7 +320,7 @@ func (d *diskPebbleStore) commitRecord(entry Entry, hashName string) error {
 	}
 	_ = b.Set(metaKey(entry.Key), raw, nil)
 	_ = b.Set(lruKey(rec.Seq, entry.Key), nil, nil)
-	_ = b.Set(hostIndexKey(entry.Host, entry.Path, entry.Key), nil, nil)
+	_ = b.Set(hostIndexKey(entry.Host, entry.Path, entry.Key), []byte(entry.Key), nil)
 	if err := b.Commit(pebble.NoSync); err != nil {
 		return err
 	}
@@ -428,10 +429,10 @@ func lruKey(seq uint64, cacheKey string) []byte {
 	return []byte(fmt.Sprintf("l|%020d|%s", seq, cacheKey))
 }
 func hostIndexPrefix(host, pathPrefix string) []byte {
-	return []byte("h|" + strings.ToLower(strings.TrimSpace(host)) + "|" + pathPrefix)
+	return []byte("h\x00" + strings.ToLower(strings.TrimSpace(host)) + "\x00" + pathPrefix)
 }
 func hostIndexKey(host, path, cacheKey string) []byte {
-	return []byte("h|" + strings.ToLower(strings.TrimSpace(host)) + "|" + path + "|" + cacheKey)
+	return []byte("h\x00" + strings.ToLower(strings.TrimSpace(host)) + "\x00" + path + "\x00" + hashKey(cacheKey))
 }
 
 func prefixUpper(prefix []byte) []byte {

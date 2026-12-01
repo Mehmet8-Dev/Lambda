@@ -350,3 +350,36 @@ func TestShardedLRUConcurrencyAndDiskEviction(t *testing.T) {
 		t.Fatalf("cache exceeded budgets: mem=%d disk=%d", stats.MemoryBytes, stats.DiskBytes)
 	}
 }
+
+func TestPurgeWithPipeDelimiterInPath(t *testing.T) {
+	now := time.Now()
+	st, err := NewStore(Config{
+		MaxMemoryBytes:       1024,
+		MemoryObjectMaxBytes: 16, // force disk tier
+		MaxDiskBytes:         64 * 1024,
+		DiskDir:              t.TempDir(),
+		Now:                  func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	p := "/search?q=a|b|c"
+	k := BuildKey("GET", "cdn.test", p, "identity")
+	if err := st.Put(Entry{
+		Key:        k,
+		Host:       "cdn.test",
+		Path:       p,
+		StatusCode: 200,
+		ExpiresAt:  now.Add(time.Minute),
+	}, bytes.Repeat([]byte("z"), 64)); err != nil {
+		t.Fatal(err)
+	}
+	if n := st.PurgeExact("cdn.test", p); n != 1 {
+		t.Fatalf("expected 1 purged entry for pipe-containing path, got %d", n)
+	}
+	if _, ok := st.Get(k); ok {
+		t.Fatal("expected pipe-containing entry to be absent after purge")
+	}
+}
