@@ -203,3 +203,39 @@ func TestHeadRequestPreservesContentLengthAndUsesGetCache(t *testing.T) {
 			originHits.Load()-hitsAfterGet, h2Rec.Header().Get("Content-Length"), h2Rec.Body.Len())
 	}
 }
+
+func TestEdgeServerBlocksPrivateOriginAtDial(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer origin.Close()
+
+	cs, err := cache.NewStore(cache.Config{MaxMemoryBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	edge := NewEdgeServer(EdgeConfig{
+		ID:                  "edge-egress-guard",
+		BlockPrivateOrigins: true,
+	}, cs)
+	edge.UpdateOrigins([]protocol.OriginRule{{
+		Host:      "blocked.example.com",
+		OriginURL: origin.URL,
+	}})
+
+	req := httptest.NewRequest(http.MethodGet, "https://blocked.example.com/secret", nil)
+	req.Host = "blocked.example.com"
+	rec := httptest.NewRecorder()
+	edge.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when private origin dial blocked, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 hits on blocked loopback origin, got %d", hits.Load())
+	}
+}

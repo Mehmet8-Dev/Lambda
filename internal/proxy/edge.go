@@ -18,6 +18,7 @@ import (
 
 	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
 	"github.com/Mehmet8-Dev/Lambda/internal/cache"
+	"github.com/Mehmet8-Dev/Lambda/internal/netguard"
 	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
@@ -48,11 +49,12 @@ type EdgeConfig struct {
 	ACMEHTTPAddr      string
 	P2PServerTLS      *tls.Config
 	P2PClientTLS      *tls.Config
-	Security          SecurityConfig
-	MaxFetchBytes     int64
-	OriginTimeout     time.Duration
-	PeerTimeout       time.Duration
-	CircuitBreaker    CircuitBreakerConfig
+	Security            SecurityConfig
+	BlockPrivateOrigins bool
+	MaxFetchBytes       int64
+	OriginTimeout       time.Duration
+	PeerTimeout         time.Duration
+	CircuitBreaker      CircuitBreakerConfig
 }
 
 // EdgeServer serves external client traffic over HTTP/1.1, HTTP/2, and HTTP/3
@@ -148,6 +150,7 @@ func NewEdgeServer(cfg EdgeConfig, store *cache.Store) *EdgeServer {
 		originClient: &http.Client{
 			Timeout: cfg.OriginTimeout,
 			Transport: &http.Transport{
+				DialContext:         netguard.NewOriginDialer(10*time.Second, 30*time.Second, cfg.BlockPrivateOrigins).DialContext,
 				MaxIdleConns:        128,
 				MaxIdleConnsPerHost: 32,
 				IdleConnTimeout:     90 * time.Second,
