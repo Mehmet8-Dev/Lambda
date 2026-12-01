@@ -192,23 +192,40 @@ func (e *EdgeServer) fetchFromOrigin(
 		}
 		rawEncoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 		rawBody := prefix
+		decodedEnc := "identity"
 		if rawEncoding != "" && rawEncoding != "identity" {
-			rawBody, _ = decompressIfNeeded(rawEncoding, rawBody)
+			decLimit := limit
+			if decLimit <= 0 || decLimit > maxDecompressBytes {
+				decLimit = maxDecompressBytes
+			}
+			var decErr error
+			rawBody, decodedEnc, decErr = decompressIfNeeded(rawEncoding, rawBody, decLimit)
+			if decErr != nil {
+				return fetchedObject{}, cache.ErrObjectTooLarge
+			}
 		}
 		headers := sanitizeHeaders(resp.Header)
-		headers.Del("Content-Encoding")
 		headers.Del("Content-Length")
 		if cacheable && rule.StripResponseCookies {
 			headers.Del("Set-Cookie")
 		}
 
-		contentType := headers.Get("Content-Type")
-		outBody, finalEnc, compressed := compressBody(targetEncoding, contentType, rawBody)
-		storedEnc := "identity"
-		if compressed {
-			headers.Set("Content-Encoding", finalEnc)
-			appendVary(headers, "Accept-Encoding")
-			storedEnc = finalEnc
+		outBody := rawBody
+		storedEnc := decodedEnc
+		if decodedEnc == "identity" {
+			headers.Del("Content-Encoding")
+			contentType := headers.Get("Content-Type")
+			var finalEnc string
+			var compressed bool
+			outBody, finalEnc, compressed = compressBody(targetEncoding, contentType, rawBody)
+			if compressed {
+				headers.Set("Content-Encoding", finalEnc)
+				appendVary(headers, "Accept-Encoding")
+				storedEnc = finalEnc
+			}
+		} else {
+			// Origin returned an unsupported encoding (e.g. zstd); pass through without caching under identity/br/gzip.
+			cacheable = false
 		}
 		entry := cache.Entry{
 			Key:        cache.BuildKeyWithVary(method, host, pathAndQuery, storedEnc, varySig),

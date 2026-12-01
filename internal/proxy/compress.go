@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -12,9 +13,12 @@ import (
 )
 
 const (
-	minCompressBytes = 256
-	maxCompressBytes = 16 << 20
+	minCompressBytes   = 256
+	maxCompressBytes   = 16 << 20
+	maxDecompressBytes = 16 << 20
 )
+
+var errDecompressedTooLarge = errors.New("decompressed origin body exceeds safety limit")
 
 // NegotiateEncoding picks the preferred response content-encoding ("br", "gzip",
 // or "identity") from the request Accept-Encoding header. Range requests always
@@ -127,26 +131,40 @@ func compressBody(encoding string, contentType string, raw []byte) ([]byte, stri
 	}
 }
 
-func decompressIfNeeded(originEncoding string, body []byte) ([]byte, string) {
-	switch strings.ToLower(strings.TrimSpace(originEncoding)) {
+func decompressIfNeeded(originEncoding string, body []byte, maxBytes int64) ([]byte, string, error) {
+	enc := strings.ToLower(strings.TrimSpace(originEncoding))
+	if enc == "" || enc == "identity" {
+		return body, "identity", nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxDecompressBytes
+	}
+	switch enc {
 	case "gzip":
 		r, err := gzip.NewReader(bytes.NewReader(body))
 		if err != nil {
-			return body, originEncoding
+			return body, enc, nil
 		}
 		defer r.Close()
-		out, err := io.ReadAll(r)
+		out, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 		if err != nil {
-			return body, originEncoding
+			return body, enc, nil
 		}
-		return out, "identity"
+		if int64(len(out)) > maxBytes {
+			return nil, enc, errDecompressedTooLarge
+		}
+		return out, "identity", nil
 	case "br":
-		out, err := io.ReadAll(brotli.NewReader(bytes.NewReader(body)))
+		out, err := io.ReadAll(io.LimitReader(brotli.NewReader(bytes.NewReader(body)), maxBytes+1))
 		if err != nil {
-			return body, originEncoding
+			return body, enc, nil
 		}
-		return out, "identity"
+		if int64(len(out)) > maxBytes {
+			return nil, enc, errDecompressedTooLarge
+		}
+		return out, "identity", nil
 	default:
-		return body, "identity"
+		// Preserve unknown Content-Encoding (e.g. zstd/deflate) instead of corrupting it.
+		return body, enc, nil
 	}
 }
