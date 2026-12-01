@@ -12,6 +12,7 @@ import (
 
 	"github.com/Mehmet8-Dev/Lambda/internal/edge"
 	"github.com/Mehmet8-Dev/Lambda/internal/proxy"
+	"github.com/Mehmet8-Dev/Lambda/internal/telemetry"
 	"github.com/Mehmet8-Dev/Lambda/internal/transport"
 )
 
@@ -56,7 +57,9 @@ func main() {
 	trustProxyHeaders := flag.Bool("trust-proxy-headers", false, "trust X-Forwarded-For / X-Real-IP for rate limiting")
 	trustedProxies := flag.String("trusted-proxies", "", "comma-separated CIDR/IP allowlist of proxies permitted to forward client IP headers")
 	enableWAF := flag.Bool("waf", true, "enable lightweight Edge WAF rules when -edge-addr is active")
+	logFormat := flag.String("log-format", "text", "log format: text or json")
 	flag.Parse()
+	telemetry.ConfigureLogger(*logFormat)
 
 	if *payloadKeyFile != "" {
 		if *payloadKeyHex != "" {

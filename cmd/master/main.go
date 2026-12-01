@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -44,7 +45,9 @@ func main() {
 	payloadKeyHex := flag.String("payload-key-hex", "", "optional 64-hex-character ChaCha20-Poly1305 payload key")
 	payloadKeyFile := flag.String("payload-key-file", "", "file containing optional 64-hex-character payload key (preferred over command-line key)")
 	controlTokenFile := flag.String("control-token-file", "", "required file containing bearer token for control API")
+	logFormat := flag.String("log-format", "text", "log format: text or json")
 	flag.Parse()
+	telemetry.ConfigureLogger(*logFormat)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -345,14 +348,14 @@ func main() {
 	transport.RegisterControlService(grpcServer, handler)
 
 	go func() {
-		log.Printf("[master] listening on %s (mTLS + Protobuf)", *addr)
+		slog.Info("master gRPC control plane listening", "addr", *addr, "master_id", *masterID)
 		if err := grpcServer.Serve(lis); err != nil {
-			log.Printf("[master] serve error: %v", err)
+			slog.Error("master gRPC serve error", "err", err)
 		}
 	}()
 
 	<-ctx.Done()
-	log.Println("[master] shutting down...")
+	slog.Info("master shutting down", "master_id", *masterID)
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = metricsSrv.Shutdown(shutCtx)
 	shutCancel()

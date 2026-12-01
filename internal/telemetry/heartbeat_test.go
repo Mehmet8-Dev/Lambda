@@ -75,3 +75,12 @@ func TestHeartbeatSweeperTriggersOnStale(t *testing.T) {
 		t.Fatal("expected StartSweeper to invoke OnStale")
 	}
 }
+
+func TestConfigureLoggerFormats(t *testing.T) {
+	if l := ConfigureLogger("json"); l == nil {
+		t.Fatal("expected non-nil JSON logger")
+	}
+	if l := ConfigureLogger("text"); l == nil {
+		t.Fatal("expected non-nil text logger")
+	}
+}

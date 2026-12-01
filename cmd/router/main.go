@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/routing"
+	"github.com/Mehmet8-Dev/Lambda/internal/telemetry"
 )
 
 func main() {
@@ -29,7 +30,9 @@ func main() {
 	subnets := flag.String("subnets", "", "comma-separated CIDR=region mappings (e.g. 10.1.0.0/16=tr,10.2.0.0/16=de)")
 	syncInterval := flag.Duration("sync-interval", 3*time.Second, "control plane sync interval")
 	probeInterval := flag.Duration("probe-interval", 5*time.Second, "edge RTT probe interval")
+	logFormat := flag.String("log-format", "text", "log format: text or json")
 	flag.Parse()
+	telemetry.ConfigureLogger(*logFormat)
 
 	var token string
 	if *tokenFile != "" {
