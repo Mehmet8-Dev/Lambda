@@ -19,8 +19,11 @@ import (
 )
 
 func main() {
-	controlURL := flag.String("control", "http://127.0.0.1:9090", "master control HTTP URL")
+	controlURL := flag.String("control", "http://127.0.0.1:9090", "master control HTTP URL (http:// or https://)")
 	tokenFile := flag.String("control-token-file", "", "file containing bearer token for control API")
+	controlCert := flag.String("control-cert", "", "optional client TLS certificate for Control Plane mTLS")
+	controlKey := flag.String("control-key", "", "optional client TLS key for Control Plane mTLS")
+	controlSNI := flag.String("control-sni", "", "optional TLS ServerName for https Control Plane")
 	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "L7 HTTP router listen address")
 	httpMode := flag.String("mode", "redirect", "L7 router mode: redirect or proxy")
 	dnsAddr := flag.String("dns-addr", "127.0.0.1:1053", "Geo/Latency DNS listen address (empty to disable)")
@@ -56,10 +59,16 @@ func main() {
 		}
 	}
 
+	controlClientTLS, err := buildControlClientTLS(*controlURL, *caFile, *controlCert, *controlKey, *controlSNI)
+	if err != nil {
+		log.Fatalf("control client tls: %v", err)
+	}
+
 	r := routing.NewRouter(routing.Config{
-		EdgeTLS:       *edgeTLS,
-		EdgeClientTLS: edgeClientTLS,
-		SubnetRegions: parseSubnets(*subnets),
+		EdgeTLS:          *edgeTLS,
+		EdgeClientTLS:    edgeClientTLS,
+		ControlClientTLS: controlClientTLS,
+		SubnetRegions:    parseSubnets(*subnets),
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -145,4 +154,36 @@ func parseSubnets(raw string) map[string]string {
 		}
 	}
 	return out
+}
+
+func buildControlClientTLS(controlURL, caFile, certFile, keyFile, sni string) (*tls.Config, error) {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(controlURL)), "https://") {
+		return nil, nil
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ServerName: strings.TrimSpace(sni),
+	}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("invalid CA PEM for control client")
+		}
+		cfg.RootCAs = pool
+	}
+	if certFile != "" || keyFile != "" {
+		if certFile == "" || keyFile == "" {
+			return nil, errors.New("both -control-cert and -control-key must be set together")
+		}
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	return cfg, nil
 }

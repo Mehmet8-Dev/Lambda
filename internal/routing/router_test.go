@@ -2,7 +2,15 @@ package routing
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -197,5 +205,93 @@ func TestDNSGeoAndHealthFailover(t *testing.T) {
 	cname, ok := resp4.Answer[0].(*dns.CNAME)
 	if !ok || cname.Target != "eu-01.edge.example.com." {
 		t.Fatalf("expected CNAME eu-01.edge.example.com., got %+v", resp4.Answer[0])
+	}
+}
+
+func TestRouterSyncFromControlPlaneMTLS(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "lambda-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+
+	makeCert := func(cn string, ips []net.IP, eku x509.ExtKeyUsage) tls.Certificate {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{eku},
+			IPAddresses:  ips,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &k.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k}
+	}
+
+	srvCert := makeCert("lambda-master-ctrl", []net.IP{net.ParseIP("127.0.0.1")}, x509.ExtKeyUsageServerAuth)
+	cliCert := makeCert("lambda-router", nil, x509.ExtKeyUsageClientAuth)
+
+	ctrlSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/edges" || r.Header.Get("Authorization") != "Bearer tok-1" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"edges":[{"id":"edge-mtls","status":"online","telemetry":{"region":"tr","http_addr":"127.0.0.5:8443"}}]}`))
+	}))
+	ctrlSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{srvCert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}
+	ctrlSrv.StartTLS()
+	defer ctrlSrv.Close()
+
+	// Without client cert -> mTLS handshake must fail.
+	noCertRouter := NewRouter(Config{
+		ControlClientTLS: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
+	})
+	if err := noCertRouter.SyncFromControlPlane(context.Background(), ctrlSrv.URL, "tok-1"); err == nil {
+		t.Fatal("expected SyncFromControlPlane without client cert to fail against mTLS server")
+	}
+
+	// With client cert -> succeeds and populates edges.
+	mtlsRouter := NewRouter(Config{
+		ControlClientTLS: &tls.Config{
+			Certificates: []tls.Certificate{cliCert},
+			RootCAs:      pool,
+			MinVersion:   tls.VersionTLS13,
+		},
+	})
+	if err := mtlsRouter.SyncFromControlPlane(context.Background(), ctrlSrv.URL, "tok-1"); err != nil {
+		t.Fatalf("expected SyncFromControlPlane with mTLS client cert to succeed, got %v", err)
+	}
+	target, ok := mtlsRouter.SelectEdge("")
+	if !ok || target.ID != "edge-mtls" {
+		t.Fatalf("expected edge-mtls selected after mTLS sync, got ok=%v target=%+v", ok, target)
 	}
 }

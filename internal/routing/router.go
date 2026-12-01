@@ -57,9 +57,10 @@ type probeState struct {
 }
 
 type Config struct {
-	EdgeTLS       bool
-	EdgeClientTLS *tls.Config
-	SubnetRegions map[string]string
+	EdgeTLS          bool
+	EdgeClientTLS    *tls.Config
+	ControlClientTLS *tls.Config
+	SubnetRegions    map[string]string
 }
 
 func NewRouter(cfg Config) *Router {
@@ -68,6 +69,14 @@ func NewRouter(cfg Config) *Router {
 		ForceAttemptHTTP2:   true,
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     60 * time.Second,
+	}
+	ctrlClient := &http.Client{Timeout: 3 * time.Second}
+	if cfg.ControlClientTLS != nil {
+		ctrlClient.Transport = &http.Transport{
+			TLSClientConfig:   cfg.ControlClientTLS,
+			ForceAttemptHTTP2: true,
+			IdleConnTimeout:   60 * time.Second,
+		}
 	}
 	parsed := make([]subnetRule, 0, len(cfg.SubnetRegions))
 	for cidrOrIP, reg := range cfg.SubnetRegions {
@@ -91,7 +100,7 @@ func NewRouter(cfg Config) *Router {
 			Timeout:   2 * time.Second,
 			Transport: edgeTransport,
 		},
-		ctrlClient: &http.Client{Timeout: 3 * time.Second},
+		ctrlClient: ctrlClient,
 		proxies:    make(map[string]*httputil.ReverseProxy),
 	}
 }
