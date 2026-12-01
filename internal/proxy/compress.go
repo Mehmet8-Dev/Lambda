@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/andybalholm/brotli"
 )
@@ -18,7 +19,20 @@ const (
 	maxDecompressBytes = 16 << 20
 )
 
-var errDecompressedTooLarge = errors.New("decompressed origin body exceeds safety limit")
+var (
+	errDecompressedTooLarge = errors.New("decompressed origin body exceeds safety limit")
+
+	brotliWriterPool = sync.Pool{
+		New: func() any {
+			return brotli.NewWriterLevel(io.Discard, brotli.DefaultCompression)
+		},
+	}
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			return gzip.NewWriter(io.Discard)
+		},
+	}
+)
 
 // NegotiateEncoding picks the preferred response content-encoding ("br", "gzip",
 // or "identity") from the request Accept-Encoding header. Range requests always
@@ -106,23 +120,25 @@ func compressBody(encoding string, contentType string, raw []byte) ([]byte, stri
 	switch encoding {
 	case "br":
 		var buf bytes.Buffer
-		w := brotli.NewWriterLevel(&buf, brotli.DefaultCompression)
-		if _, err := w.Write(raw); err != nil {
-			_ = w.Close()
-			return raw, "identity", false
-		}
-		if err := w.Close(); err != nil {
+		w := brotliWriterPool.Get().(*brotli.Writer)
+		w.Reset(&buf)
+		_, writeErr := w.Write(raw)
+		closeErr := w.Close()
+		w.Reset(io.Discard)
+		brotliWriterPool.Put(w)
+		if writeErr != nil || closeErr != nil {
 			return raw, "identity", false
 		}
 		return buf.Bytes(), "br", true
 	case "gzip":
 		var buf bytes.Buffer
-		w := gzip.NewWriter(&buf)
-		if _, err := w.Write(raw); err != nil {
-			_ = w.Close()
-			return raw, "identity", false
-		}
-		if err := w.Close(); err != nil {
+		w := gzipWriterPool.Get().(*gzip.Writer)
+		w.Reset(&buf)
+		_, writeErr := w.Write(raw)
+		closeErr := w.Close()
+		w.Reset(io.Discard)
+		gzipWriterPool.Put(w)
+		if writeErr != nil || closeErr != nil {
 			return raw, "identity", false
 		}
 		return buf.Bytes(), "gzip", true

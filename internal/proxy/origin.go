@@ -323,8 +323,9 @@ func (e *EdgeServer) fetchFromOrigin(
 
 	// Uncacheable large stream (or no disk tier): stream directly to teeWriter.
 	if tee != nil {
-		buf := make([]byte, 32*1024)
-		_, copyErr := io.CopyBuffer(tee, io.LimitReader(fullReader, remainingLimit+int64(len(prefix))+1), buf)
+		bufPtr := copyBufPool.Get().(*[]byte)
+		_, copyErr := io.CopyBuffer(tee, io.LimitReader(fullReader, remainingLimit+int64(len(prefix))+1), *bufPtr)
+		copyBufPool.Put(bufPtr)
 		if copyErr != nil {
 			return fetchedObject{}, copyErr
 		}
@@ -380,8 +381,9 @@ func (e *EdgeServer) forwardBypass(w http.ResponseWriter, r *http.Request, rule 
 		dst.Set("X-Cache-Bypass-Reason", reason)
 	}
 	w.WriteHeader(resp.StatusCode)
-	buf := make([]byte, 32*1024)
-	n, _ := io.CopyBuffer(w, resp.Body, buf)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	n, _ := io.CopyBuffer(w, resp.Body, *bufPtr)
+	copyBufPool.Put(bufPtr)
 	e.originBytes.Add(uint64(n))
 }
 

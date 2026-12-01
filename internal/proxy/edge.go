@@ -23,6 +23,13 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // EdgeConfig configures the Edge HTTP/1.1, HTTP/2, HTTP/3, ACME, Security, and P2P servers.
 type EdgeConfig struct {
 	ID                string
@@ -711,7 +718,9 @@ func (e *EdgeServer) serveEntry(
 
 	dst.Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 	w.WriteHeader(entry.StatusCode)
-	_, _ = io.Copy(w, rc)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(w, rc, *bufPtr)
+	copyBufPool.Put(bufPtr)
 }
 
 func etagMatches(headerVal, etag string) bool {

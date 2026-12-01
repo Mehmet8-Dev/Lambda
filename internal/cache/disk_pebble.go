@@ -18,6 +18,13 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
+var diskCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 type diskRecord struct {
 	Entry    Entry  `json:"entry"`
 	HashName string `json:"hash_name"`
@@ -223,8 +230,9 @@ func (d *diskPebbleStore) PutStream(entry Entry, r io.Reader, limit int64, tee i
 	if tee != nil {
 		dst = io.MultiWriter(tmp, &resilientWriter{w: tee})
 	}
-	buf := make([]byte, 32*1024)
-	written, copyErr := io.CopyBuffer(dst, io.LimitReader(r, limit+1), buf)
+	bufPtr := diskCopyBufPool.Get().(*[]byte)
+	written, copyErr := io.CopyBuffer(dst, io.LimitReader(r, limit+1), *bufPtr)
+	diskCopyBufPool.Put(bufPtr)
 	if copyErr != nil {
 		cleanupTmp()
 		return Entry{}, nil, copyErr
