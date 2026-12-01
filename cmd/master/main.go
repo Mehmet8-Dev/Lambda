@@ -103,7 +103,13 @@ func main() {
 	}
 
 	broker := connection.NewBroker()
-	policy := authorization.NewPolicy("ping", "health_check", "sys_info")
+	clusterBus := storage.NewClusterBus(store.PrimaryDB(), *dbPrimary, *masterID, broker)
+	go clusterBus.ListenLoop(ctx)
+
+	policy := authorization.NewPolicy(
+		"ping", "health_check", "sys_info",
+		protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionConfigSync, protocol.ActionSecuritySync,
+	)
 	sched := scheduler.NewScheduler(broker, policy, 256, 4)
 	if isLeader {
 		sched.Start(ctx)
@@ -124,7 +130,7 @@ func main() {
 		}
 		env := protocol.NewEnvelope(protocol.TypeAck, "master", "all", raw)
 		env.Headers = map[string]string{"event": "peer_list"}
-		broker.Publish(*env)
+		clusterBus.BroadcastEnvelope(ctx, *env)
 	}
 	tracker := telemetry.NewHeartbeatTracker(store, *hbTTL)
 	tracker.OnStale = publishPeers
@@ -147,7 +153,7 @@ func main() {
 	exporter := metrics.NewExporter(store).WithBroker(broker)
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", exporter)
-	control := controlhttp.NewServer(store, policy).WithBearerToken(controlToken)
+	control := controlhttp.NewServer(store, policy).WithBearerToken(controlToken).WithBroadcaster(clusterBus)
 	if isLeader {
 		control.WithScheduler(sched)
 	}
@@ -186,10 +192,26 @@ func main() {
 					log.Printf("[master] register db error slave=%s: %v", slaveID, err)
 					return
 				}
-				_ = store.UpsertPeer(ctx, slaveID, peerAddr, env.Headers["capabilities"])
+				_ = store.UpsertEdgePeer(
+					ctx,
+					slaveID,
+					peerAddr,
+					env.Headers["capabilities"],
+					env.Headers["region"],
+					env.Headers["edge_http_addr"],
+					env.Headers["edge_quic_addr"],
+					env.Headers["edge_p2p_addr"],
+				)
 				_ = store.LogAudit(ctx, slaveID, "register", "ok", peerAddr)
 
 				publishPeers()
+				if origins, err := store.ListOrigins(ctx); err == nil && len(origins) > 0 {
+					if raw, err := json.Marshal(origins); err == nil {
+						syncEnv := protocol.NewEnvelope(protocol.TypeTask, "master", "slave."+slaveID, raw)
+						syncEnv.Headers = map[string]string{"action": protocol.ActionOriginSync}
+						broker.Publish(*syncEnv)
+					}
+				}
 			case protocol.TypeHearthbeat:
 				exporter.HeartbeatsTotal.Add(1)
 				if err := tracker.OnHeartbeat(ctx, slaveID); err != nil {
@@ -198,6 +220,15 @@ func main() {
 						return
 					}
 					log.Printf("[master] heartbeat db error slave=%s: %v", slaveID, err)
+					return
+				}
+				if len(env.Payload) > 0 {
+					var tel protocol.EdgeTelemetry
+					if err := json.Unmarshal(env.Payload, &tel); err == nil {
+						if err := store.UpdateEdgeTelemetry(ctx, slaveID, tel); err != nil {
+							log.Printf("[master] edge telemetry update slave=%s: %v", slaveID, err)
+						}
+					}
 				}
 			case protocol.TypeResult:
 				if env.CorrID != "" {
