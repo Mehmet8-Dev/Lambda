@@ -56,14 +56,14 @@ Lambda separates cluster coordination (**Control Plane**) from user traffic deli
    * `internal/authentication`: mTLS certificate verification, exponential backoff, and RFC 8555 ACME (`autocert.Manager`) certificate automation.
    * `internal/authorization`: Action-based allowlist policy for tasks and CDN control commands.
    * `internal/connection`: Lock-safe session registry and topic pub/sub `Broker`.
-   * `internal/storage`: PostgreSQL persistence, embedded migrations (`001`–`008`), advisory-lock leader election, and `ClusterBus` (`LISTEN/NOTIFY`).
-   * `internal/telemetry`: Rate-limited heartbeat tracker (`1/s` sustained, `burst 3`) and stale TTL sweeper.
+   * `internal/storage`: PostgreSQL persistence, embedded migrations (`001`–`009`), advisory-lock leader election with automatic follower failover, persistent `security_bans`/`configs`, and `ClusterBus` (`LISTEN/NOTIFY` + reconnect catch-up).
+   * `internal/telemetry`: Rate-limited heartbeat tracker (`1/s` sustained, `burst 3`), stale TTL sweeper, and `log/slog` configuration.
    * `internal/scheduler`: Bounded task worker pool, DB poller (`FOR UPDATE SKIP LOCKED`), and FNV-32a `HashRing`.
-   * `internal/controlhttp`: Bearer-protected REST API for tasks, shards, origins, purge, edge inventory, and cluster security bans.
-   * `internal/cache`: 64-shard RAM LRU, Pebble-backed disk metadata/LRU/prefix index, flat blob streaming (`PutStream`), and HTTP caching policy (`Set-Cookie` protection, query normalization, `Vary`, bypass rules).
-   * `internal/proxy`: Edge HTTP/1.1 + HTTP/2 + HTTP/3 (`quic-go`) server, Brotli/Gzip compression, mTLS P2P Origin Shield, and per-origin WAF + cluster-scaled rate limiting.
-   * `internal/routing`: Health/RTT probing, region/load scoring, GeoDNS server (`miekg/dns`), and L7 HTTP redirect/proxy handler.
-   * `internal/metrics`: Prometheus text exposition for Control Plane and aggregated per-Edge CDN counters/ratios.
+   * `internal/controlhttp`: Bearer-protected REST API for tasks, shards, origins, purge, edge inventory, persistent security bans, and dynamic global Edge config.
+   * `internal/cache`: 64-shard RAM LRU, Pebble-backed disk metadata/LRU/null-framed host index, generation-safe disk blobs (`PutStream`), and HTTP caching policy (`Set-Cookie` protection, query normalization, `Vary`, bypass rules).
+   * `internal/proxy`: Edge HTTP/1.1 + HTTP/2 + HTTP/3 (`quic-go`) server, pooled Brotli/Gzip compression, mTLS P2P Origin Shield with `Vary` forwarding, SSRF-safe origin URL resolution, sharded bounded per-IP rate limiting, trusted-proxy XFF parsing, and WAF evasion normalization.
+   * `internal/routing`: Health/RTT probing, pre-parsed CIDR region/load scoring, GeoDNS server (`miekg/dns`, `A`/`AAAA`/`CNAME`), and L7 HTTP redirect/proxy handler.
+   * `internal/metrics`: Prometheus text exposition for Control Plane (with short DB scrape TTL cache) and per-Edge CDN counters + request latency histograms.
 3. **Shared Contracts (`pkg/protocol/`):**
    * Houses `Envelope`, `OriginRule`, `PurgeRequest`, `EdgeTelemetry`, `EdgeNodeInfo`, and `SecuritySyncPayload` without leaking internal implementation details.
 

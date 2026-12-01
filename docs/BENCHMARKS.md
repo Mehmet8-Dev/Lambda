@@ -21,14 +21,18 @@ go run ./cmd/cdnbench \
 
 ---
 
-## 2. Control Plane Micro-Benchmarks
+## 2. Control Plane & Edge Micro-Benchmarks
 
 Measured with `go test -bench=. -benchmem ./tests/benchmark`:
 
 | Benchmark | Time / Op | Memory / Op | Allocations |
 | :--- | :--- | :--- | :--- |
-| `BenchmarkBrokerPublish-12` | `102.6 ns/op` | `0 B/op` | `0 allocs/op` |
-| `BenchmarkPayloadCodecEncrypt-12` | `305.3 ns/op` | `304 B/op` | `2 allocs/op` |
+| `BenchmarkBrokerPublish-12` | `106.6 ns/op` | `0 B/op` | `0 allocs/op` |
+| `BenchmarkPayloadCodecEncrypt-12` | `317.7 ns/op` | `304 B/op` | `2 allocs/op` |
+| `BenchmarkCacheStoreGetMemory-12` | `392.9 ns/op` | `496 B/op` | `5 allocs/op` |
+| `BenchmarkCacheStoreGetDisk-12` | `20327 ns/op` | `2859 B/op` | `36 allocs/op` |
+| `BenchmarkSecurityGuardInspectWAF-12` | `1183 ns/op` | `208 B/op` | `6 allocs/op` |
+| `BenchmarkEdgeServeHTTPMemoryHit-12` | `5008 ns/op` | `3543 B/op` | `42 allocs/op` |
 
 ---
 

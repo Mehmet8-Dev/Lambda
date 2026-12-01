@@ -31,16 +31,17 @@ Defined in [api/control/v1/control.proto](file:///home/mehmet/Lambda/api/control
 
 1. **`origin_sync`:** Payload is `[]protocol.OriginRule`. Updates host routing, TTL, query-stripping, `Vary`, cookie safety, rate limits, and WAF overrides in memory on every connected Edge.
 2. **`purge_cache`:** Payload is `protocol.PurgeRequest` (`{"host":"...", "mode":"exact|prefix", "path":"..."}`). Purges matching entries from both the 64-shard RAM LRU and Pebble disk store.
-3. **`security_sync`:** Payload is `protocol.SecuritySyncPayload` (`{"blocked_ips":["..."]}`). Updates the dynamic IP/CIDR blocklist across all Edges immediately.
+3. **`security_sync`:** Payload is `protocol.SecuritySyncPayload` (`{"blocked_ips":["..."]}`). Persisted in `security_bans`, distributed across all Edges immediately, and synced automatically to late-joining Edges upon `REGISTER`.
+4. **`config_sync`:** Payload is `protocol.EdgeConfigPayload` (`enable_waf`, `rate_limit_rps`, `rate_limit_burst`, `max_uri_length`, `blocked_user_agents`). Persisted in `configs` and synced dynamically across connected and newly registered Edges.
 
 ---
 
 ## 3. Multi-Master Cluster Bus
 
 When multiple Master instances share PostgreSQL:
-* Only one Master acquires the PostgreSQL advisory lock (`leaderLockID`) to poll the `tasks` lease table (`pending -> leased -> delivered -> completed|failed`, max 5 attempts before `dead_letter`).
-* Every Master (leader and followers) subscribes to PostgreSQL `LISTEN lambda_control_events` via [cluster_bus.go](file:///home/mehmet/Lambda/internal/storage/cluster_bus.go).
-* Any broadcast (`peer_list`, `origin_sync`, `purge_cache`, `security_sync`) persists an event row in `cluster_events` and emits `NOTIFY`, ensuring follower Masters immediately replay the envelope to Edges attached to them.
+* One Master holds the PostgreSQL advisory lock (`leaderLockID`) to poll the `tasks` lease table (`pending -> leased -> delivered -> completed|failed`, max 5 attempts before `dead_letter`). Follower Masters periodically retry advisory-lock acquisition and promote automatically on leader loss (explicitly calling `pg_advisory_unlock` on graceful step-down).
+* Every Master (leader and followers) subscribes to PostgreSQL `LISTEN lambda_control_events` via [cluster_bus.go](file:///home/mehmet/Lambda/internal/storage/cluster_bus.go) and catches up on missed `cluster_events` rows (`id > last_event_id`) upon reconnect.
+* Any broadcast (`peer_list`, `origin_sync`, `purge_cache`, `security_sync`, `config_sync`) persists an event row in `cluster_events` and emits `NOTIFY`, ensuring follower Masters immediately replay the envelope to Edges attached to them.
 
 ---
 

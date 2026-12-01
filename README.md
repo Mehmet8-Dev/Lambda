@@ -38,23 +38,26 @@ Lambda/
 ## Key Capabilities
 
 * **Control Plane (`cmd/master`):**
-  * mTLS-authenticated gRPC bidirectional stream with ChaCha20-Poly1305 end-to-end payload encryption.
-  * Multi-Master HA via PostgreSQL advisory locks (`masters`) and real-time `LISTEN/NOTIFY` (`cluster_events`) broker synchronization so follower Masters propagate `origin_sync`, `purge_cache`, `security_sync`, and `peer_list` across all connected Edges.
-  * Bearer-protected Control HTTP API (`127.0.0.1:9090` by default, requires `-control-token-file`).
+  * mTLS-authenticated gRPC bidirectional stream with ChaCha20-Poly1305 end-to-end payload encryption and context-aware stream shutdown.
+  * Multi-Master HA via PostgreSQL advisory locks (`masters`) with automatic follower failover promotion and real-time `LISTEN/NOTIFY` (`cluster_events`) broker synchronization with reconnect catch-up so follower Masters propagate `origin_sync`, `purge_cache`, `security_sync`, `config_sync`, and `peer_list` across all connected Edges.
+  * Bearer-protected Control REST API (`127.0.0.1:9090` by default, requires `-control-token-file`), including persistent security IP bans (`security_bans`) and dynamic global Edge configuration (`configs`).
 * **Edge Data Plane (`cmd/slave` + `internal/edge` + `internal/proxy` + `internal/cache`):**
-  * Dual-stack **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC)** with automatic `Alt-Svc` advertisement and dynamic Brotli/Gzip negotiation (`Vary: Accept-Encoding`).
-  * **Two-Tier Cache:** 64-shard in-memory LRU for hot objects paired with a **Pebble** metadata/LRU/prefix index and flat disk blobs; `PutStream` streams multi-gigabyte files to disk and the client simultaneously with a 32 KiB buffer.
-  * **HTTP Semantics & Safety:** `singleflight` thundering-herd collapse, `ETag` (`304` revalidation), `stale-while-revalidate`, `Range` (`206 Partial Content`), query-parameter stripping (`ignore_query_params`), custom `vary_headers`, cookie/path bypasses, and `Set-Cookie` cache-leak protection (`strip_response_cookies`).
-  * **P2P Origin Shield:** Uses [sharding.go](file:///home/mehmet/Lambda/internal/scheduler/sharding.go) `HashRing` + mTLS `/_lambda/peer` to fetch cold cluster objects via their consistent-hash owner (`X-Cache: PEER-HIT`).
-  * **Edge Security & Public Production Readiness:** Public `-advertise-*` flags, automatic **ACME / Let's Encrypt** (`-acme-domains`, `-acme-email`, `-acme-http-addr`), per-IP and cluster-scaled rate limiting, dynamic cluster IP bans, and configurable WAF (URL, query, UA, and `POST/PUT` body inspection with per-origin `off`/`detect`/`on` overrides).
+  * Dual-stack **HTTP/1.1, HTTP/2, and HTTP/3 (QUIC)** with automatic `Alt-Svc` advertisement (using public `-advertise-quic-addr`), dynamic Brotli/Gzip negotiation (`Vary: Accept-Encoding`), pooled writers/buffers, and bounded origin decompression.
+  * **Two-Tier Cache:** 64-shard in-memory LRU for hot objects paired with a **Pebble** metadata/LRU/null-framed prefix index and generation-isolated disk blobs (plus startup orphan cleanup); `PutStream` streams multi-gigabyte files to disk and the client simultaneously with a pooled 32 KiB buffer.
+  * **HTTP Semantics & Safety:** `singleflight` thundering-herd collapse decoupled from first-caller cancellation, `HEAD` `Content-Length` preservation, weak/strong `ETag` (`304` revalidation), deduplicated `stale-while-revalidate`, `Range` (`206 Partial Content`), query-parameter stripping (`ignore_query_params`), custom `vary_headers`, cookie/path bypasses, SSRF-safe origin URL resolution, and `Set-Cookie` cache-leak protection (`strip_response_cookies`).
+  * **P2P Origin Shield:** Uses [sharding.go](file:///home/mehmet/Lambda/internal/scheduler/sharding.go) `HashRing` + mTLS `/_lambda/peer` with `Vary` header propagation to fetch cold cluster objects via their consistent-hash owner (`X-Cache: PEER-HIT`).
+  * **Edge Security & Observability:** Public `-advertise-*` flags, automatic **ACME / Let's Encrypt** (isolated from internal mTLS fallback), 64-shard bounded per-IP and cluster-scaled rate limiting, `-trusted-proxies` right-to-left XFF parsing, persistent cluster IP bans, multi-pass WAF evasion normalization, dedicated `-edge-metrics-addr` Prometheus `/metrics` with latency histograms, and structured `log/slog` (`-log-format=json|text`).
 * **Routing Engine (`cmd/router`):**
-  * Polls `/api/v1/edges`, probes `/_lambda/health` RTT, and routes clients via **Geo/Latency DNS** (EDNS0 Client Subnet + regional subdomain) or **L7 HTTP (`redirect` / `proxy`)**.
+  * Polls `/api/v1/edges`, probes `/_lambda/health` RTT, and routes clients via **Geo/Latency DNS** (EDNS0 Client Subnet, regional subdomain, IP `A`/`AAAA` and hostname `CNAME` records) or **L7 HTTP (`redirect` / `proxy`)**.
 
 ## Quick Start (Local Lab & Tests)
 
 ```bash
 # Run full unit + integration test suite with race detector
 make test
+
+# Run PostgreSQL storage integration tests against ephemeral Docker Postgres
+make test-db
 
 # Start Docker PostgreSQL + 1 Master + 3 Edges (TR/DE/NL) + 1 Origin + 1 Router + H2/H3 Benchmarks
 make cdn-lab
