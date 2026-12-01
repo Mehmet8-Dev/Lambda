@@ -614,3 +614,75 @@ func TestEdgeProductionStreamingRulesWAFAndAdvertise(t *testing.T) {
 		t.Fatalf("expected WAFBlocked=1, got %d", edge.Telemetry().WAFBlocked)
 	}
 }
+
+func TestSingleflightSurvivesFirstCallerCancelAndWeakETag304(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var originHits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHits.Add(1)
+		if r.URL.Path == "/slow-cancel" {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("ETag", `W/"v1"`)
+		_, _ = w.Write([]byte("shared-body"))
+	}))
+	defer origin.Close()
+
+	cs, err := cache.NewStore(cache.Config{MaxMemoryBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	edge := NewEdgeServer(EdgeConfig{ID: "edge-sf", OriginTimeout: 5 * time.Second}, cs)
+	edge.UpdateOrigins([]protocol.OriginRule{{Host: "cdn.example.local", OriginURL: origin.URL}})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	req1, _ := http.NewRequestWithContext(ctx1, http.MethodGet, "https://cdn.example.local/slow-cancel", nil)
+	req1.Host = "cdn.example.local"
+
+	req2 := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/slow-cancel", nil)
+	req2.Host = "cdn.example.local"
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rec1 := httptest.NewRecorder()
+		edge.ServeHTTP(rec1, req1)
+	}()
+
+	<-started
+	rec2 := httptest.NewRecorder()
+	go func() {
+		defer wg.Done()
+		edge.ServeHTTP(rec2, req2)
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	cancel1() // Cancel first caller while origin is still blocked!
+	close(release)
+	wg.Wait()
+
+	if rec2.Code != http.StatusOK || rec2.Body.String() != "shared-body" || originHits.Load() != 1 {
+		t.Fatalf("expected second caller to succeed with 1 origin hit, code=%d body=%q hits=%d", rec2.Code, rec2.Body.String(), originHits.Load())
+	}
+
+	// Weak ETag conditional request returns 304
+	req3 := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/slow-cancel", nil)
+	req3.Host = "cdn.example.local"
+	req3.Header.Set("If-None-Match", `"v1"`)
+	rec3 := httptest.NewRecorder()
+	edge.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for weak/strong ETag match, got %d", rec3.Code)
+	}
+}

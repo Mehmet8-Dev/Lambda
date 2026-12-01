@@ -237,7 +237,9 @@ func (e *EdgeServer) handlePeerFetch(w http.ResponseWriter, r *http.Request) {
 		if res, _, hit := e.lookupCache(method, host, pathAndQuery, enc, varySig); hit && !res.Expired {
 			return shieldResult{entry: res.Entry, open: res.OpenReader, peerStatus: "HIT", cacheable: true}, nil
 		}
-		fetched, err := e.fetchFromOrigin(r.Context(), rule, method, host, pathAndQuery, enc, varySig, "", r.Header, nil, nil)
+		fillCtx, fillCancel := context.WithTimeout(e.bgCtx, e.cfg.OriginTimeout)
+		defer fillCancel()
+		fetched, err := e.fetchFromOrigin(fillCtx, rule, method, host, pathAndQuery, enc, varySig, "", r.Header, nil, nil)
 		if err != nil {
 			return shieldResult{}, err
 		}

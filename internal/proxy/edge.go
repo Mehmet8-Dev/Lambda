@@ -84,8 +84,9 @@ type EdgeServer struct {
 	originBytes atomic.Uint64
 	activeConns atomic.Int64
 
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
+	bgCtx     context.Context
+	bgCancel  context.CancelFunc
+	swrActive sync.Map
 }
 
 func NewEdgeServer(cfg EdgeConfig, store *cache.Store) *EdgeServer {
@@ -439,7 +440,9 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		status := "HIT"
 		if res.Stale {
 			status = "STALE"
-			go e.revalidateAsync(rule, r.Method, host, normPath, enc, varySig, res.Entry.Key, res.Entry.ETag, r.Header.Clone())
+			if _, loaded := e.swrActive.LoadOrStore(res.Entry.Key, struct{}{}); !loaded {
+				go e.revalidateAsync(rule, r.Method, host, normPath, enc, varySig, res.Entry.Key, res.Entry.ETag, r.Header.Clone())
+			}
 		}
 		e.serveLookupResult(cw, r, res, status, "")
 		return
@@ -469,9 +472,12 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}, nil
 		}
 
+		fillCtx, fillCancel := context.WithTimeout(e.bgCtx, e.cfg.OriginTimeout)
+		defer fillCancel()
+
 		// Conditional revalidation if expired entry with ETag exists.
 		if res, effectiveKey, hit := e.lookupCache(r.Method, host, normPath, enc, varySig); hit && res.Expired && res.Entry.ETag != "" {
-			fetched, err := e.fetchFromOrigin(r.Context(), rule, r.Method, host, normPath, enc, varySig, res.Entry.ETag, r.Header, streamTee, nil)
+			fetched, err := e.fetchFromOrigin(fillCtx, rule, r.Method, host, normPath, enc, varySig, res.Entry.ETag, r.Header, streamTee, nil)
 			if err == nil && fetched.notModified {
 				now := time.Now()
 				var staleUntil time.Time
@@ -514,7 +520,7 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// Cooperative HashRing P2P fetch / Origin Shield.
 		if peer, ok := e.selectOwnerPeer(cacheKey); ok {
-			if fetched, peerStatus, err := e.fetchFromPeer(r.Context(), peer, rule, r.Header, r.Method, host, normPath, enc, varySig, cacheKey); err == nil {
+			if fetched, peerStatus, err := e.fetchFromPeer(fillCtx, peer, rule, r.Header, r.Method, host, normPath, enc, varySig, cacheKey); err == nil {
 				openFn := fetched.open
 				tier := ""
 				if !fetched.streamedDisk {
@@ -542,7 +548,7 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Direct Origin fetch (streams directly to cw + disk when > MemoryObjectMaxBytes).
-		fetched, err := e.fetchFromOrigin(r.Context(), rule, r.Method, host, normPath, enc, varySig, "", r.Header, streamTee, nil)
+		fetched, err := e.fetchFromOrigin(fillCtx, rule, r.Method, host, normPath, enc, varySig, "", r.Header, streamTee, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -603,6 +609,7 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *EdgeServer) revalidateAsync(rule protocol.OriginRule, method, host, pathAndQuery, enc, varySig, cacheKey, etag string, reqHeaders http.Header) {
+	defer e.swrActive.Delete(cacheKey)
 	_, _, _ = e.cache.Do("swr:"+cacheKey, func() (any, error) {
 		ctx, cancel := context.WithTimeout(e.bgCtx, e.cfg.OriginTimeout)
 		defer cancel()
@@ -671,9 +678,11 @@ func (e *EdgeServer) serveEntry(
 		dst.Set("X-Cache-Peer", peerID)
 	}
 
-	if inm := r.Header.Get("If-None-Match"); inm != "" && entry.ETag != "" && etagMatches(inm, entry.ETag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && entry.ETag != "" {
+		if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, entry.ETag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 
 	rc, err := open()
@@ -706,8 +715,10 @@ func etagMatches(headerVal, etag string) bool {
 	if strings.TrimSpace(headerVal) == "*" {
 		return true
 	}
+	normETag := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
 	for _, part := range strings.Split(headerVal, ",") {
-		if strings.TrimSpace(part) == etag {
+		p := strings.TrimPrefix(strings.TrimSpace(part), "W/")
+		if p != "" && p == normETag {
 			return true
 		}
 	}
@@ -731,6 +742,10 @@ func (w *countingResponseWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	w.bytes += uint64(n)
 	return n, err
+}
+
+func (w *countingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *countingResponseWriter) Flush() {
