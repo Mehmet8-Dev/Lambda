@@ -201,3 +201,18 @@ func TestWAFEvasionNormalization(t *testing.T) {
 		})
 	}
 }
+
+func TestRateLimiterBoundedShardedLRU(t *testing.T) {
+	guard := NewSecurityGuard(SecurityConfig{
+		RateLimitRPS:        10,
+		RateLimitBurst:      10,
+		MaxRateLimitEntries: 128, // 2 per shard across 64 shards
+	})
+	for i := 0; i < 1000; i++ {
+		ip := "192.0.2." + string(rune('0'+(i%10)))
+		_ = guard.allowIP("global|"+ip+":"+string(rune(i)), 10, 10)
+	}
+	if got := guard.limiterCount(); got > 128 {
+		t.Fatalf("expected bounded limiter count <= 128, got %d", got)
+	}
+}

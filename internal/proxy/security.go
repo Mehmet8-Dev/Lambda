@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"container/list"
 	"io"
 	"net"
 	"net/http"
@@ -15,25 +16,39 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const maxInspectBodyBytes = 64 << 10
+const (
+	maxInspectBodyBytes      = 64 << 10
+	numLimiterShards         = 64
+	defaultMaxLimiterEntries = 65536
+	limiterIdleTTL           = 5 * time.Minute
+)
 
 // SecurityConfig tunes per-IP rate limiting, cluster IP blocklists, and Edge WAF rules.
 type SecurityConfig struct {
-	RateLimitRPS      float64
-	RateLimitBurst    int
-	BlockedIPs        []string
-	BlockedUserAgents []string
-	TrustProxyHeaders bool
-	TrustedProxyCIDRs []string
-	EnableWAF         bool
-	MaxURILength      int
+	RateLimitRPS        float64
+	RateLimitBurst      int
+	MaxRateLimitEntries int
+	BlockedIPs          []string
+	BlockedUserAgents   []string
+	TrustProxyHeaders   bool
+	TrustedProxyCIDRs   []string
+	EnableWAF           bool
+	MaxURILength        int
 }
 
 type ipLimiterEntry struct {
+	key      string
 	limiter  *rate.Limiter
 	rps      float64
 	burst    int
 	lastSeen time.Time
+	elem     *list.Element
+}
+
+type limiterShard struct {
+	mu    sync.Mutex
+	items map[string]*ipLimiterEntry
+	lru   *list.List
 }
 
 // InspectionResult describes the outcome of SecurityGuard evaluation.
@@ -59,9 +74,8 @@ type SecurityGuard struct {
 
 	activeEdges atomic.Int64
 
-	mu        sync.Mutex
-	limiters  map[string]*ipLimiterEntry
-	lastSweep time.Time
+	maxPerShard int
+	shards      [numLimiterShards]limiterShard
 }
 
 func NewSecurityGuard(cfg SecurityConfig) *SecurityGuard {
@@ -74,10 +88,23 @@ func NewSecurityGuard(cfg SecurityConfig) *SecurityGuard {
 			cfg.RateLimitBurst = 1
 		}
 	}
+	maxEntries := cfg.MaxRateLimitEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxLimiterEntries
+	}
+	maxPerShard := (maxEntries + numLimiterShards - 1) / numLimiterShards
+	if maxPerShard < 1 {
+		maxPerShard = 1
+	}
 	g := &SecurityGuard{
-		cfg:       cfg,
-		limiters:  make(map[string]*ipLimiterEntry),
-		lastSweep: time.Now(),
+		cfg:         cfg,
+		maxPerShard: maxPerShard,
+	}
+	for i := range g.shards {
+		g.shards[i] = limiterShard{
+			items: make(map[string]*ipLimiterEntry),
+			lru:   list.New(),
+		}
 	}
 	g.activeEdges.Store(1)
 	g.blockedExact, g.blockedNets = parseIPList(cfg.BlockedIPs)
@@ -200,29 +227,80 @@ func (g *SecurityGuard) isBlockedIP(ip net.IP) bool {
 	return ipMatchesList(ip, g.dynBlockedExact, g.dynBlockedNets)
 }
 
+func (g *SecurityGuard) limiterShardFor(key string) *limiterShard {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	var h uint32 = offset32
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return &g.shards[h&(numLimiterShards-1)]
+}
+
 func (g *SecurityGuard) allowIP(key string, rps float64, burst int) bool {
 	now := time.Now()
-	g.mu.Lock()
-	if now.Sub(g.lastSweep) > 2*time.Minute && len(g.limiters) > 0 {
-		for k, v := range g.limiters {
-			if now.Sub(v.lastSeen) > 5*time.Minute {
-				delete(g.limiters, k)
-			}
+	sh := g.limiterShardFor(key)
+	sh.mu.Lock()
+	entry, ok := sh.items[key]
+	if ok {
+		if entry.rps != rps || entry.burst != burst {
+			entry.limiter = rate.NewLimiter(rate.Limit(rps), burst)
+			entry.rps = rps
+			entry.burst = burst
 		}
-		g.lastSweep = now
+		entry.lastSeen = now
+		sh.lru.MoveToFront(entry.elem)
+		lim := entry.limiter
+		sh.mu.Unlock()
+		return lim.Allow()
 	}
-	entry, ok := g.limiters[key]
-	if !ok || entry.rps != rps || entry.burst != burst {
-		entry = &ipLimiterEntry{
-			limiter: rate.NewLimiter(rate.Limit(rps), burst),
-			rps:     rps,
-			burst:   burst,
+
+	// Lazily evict a few idle entries from the tail, then enforce the shard cap.
+	for i := 0; i < 4 && sh.lru.Len() > 0; i++ {
+		back := sh.lru.Back()
+		tail := back.Value.(*ipLimiterEntry)
+		if now.Sub(tail.lastSeen) <= limiterIdleTTL {
+			break
 		}
-		g.limiters[key] = entry
+		sh.lru.Remove(back)
+		delete(sh.items, tail.key)
 	}
-	entry.lastSeen = now
-	g.mu.Unlock()
-	return entry.limiter.Allow()
+	for sh.lru.Len() >= g.maxPerShard {
+		back := sh.lru.Back()
+		if back == nil {
+			break
+		}
+		evict := back.Value.(*ipLimiterEntry)
+		sh.lru.Remove(back)
+		delete(sh.items, evict.key)
+	}
+
+	entry = &ipLimiterEntry{
+		key:      key,
+		limiter:  rate.NewLimiter(rate.Limit(rps), burst),
+		rps:      rps,
+		burst:    burst,
+		lastSeen: now,
+	}
+	entry.elem = sh.lru.PushFront(entry)
+	sh.items[key] = entry
+	lim := entry.limiter
+	sh.mu.Unlock()
+	return lim.Allow()
+}
+
+func (g *SecurityGuard) limiterCount() int {
+	total := 0
+	for i := range g.shards {
+		sh := &g.shards[i]
+		sh.mu.Lock()
+		total += len(sh.items)
+		sh.mu.Unlock()
+	}
+	return total
 }
 
 func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled map[string]struct{}) (string, int, bool) {
