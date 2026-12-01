@@ -2,11 +2,19 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
+
+// ConfigStore persists arbitrary cluster-wide configuration blobs in the configs table.
+type ConfigStore interface {
+	UpsertConfig(ctx context.Context, key, value string) error
+	GetConfig(ctx context.Context, key string) (string, bool, error)
+}
 
 // CDNStore extends Store with origin policy management, security bans, and edge CDN telemetry.
 type CDNStore interface {
@@ -268,4 +276,25 @@ ORDER BY s.last_seen DESC;`
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertConfig(ctx context.Context, key, value string) error {
+	const q = `
+INSERT INTO configs (key, value, updated_at)
+VALUES ($1, $2, NOW())
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`
+	_, err := s.writeDB().ExecContext(ctx, q, strings.TrimSpace(key), value)
+	return err
+}
+
+func (s *PostgresStore) GetConfig(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := s.writeDB().QueryRowContext(ctx, `SELECT value FROM configs WHERE key = $1`, strings.TrimSpace(key)).Scan(&val)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return val, true, nil
 }

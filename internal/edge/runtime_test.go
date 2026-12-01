@@ -54,4 +54,25 @@ func TestHandleActionCDNAndBuiltin(t *testing.T) {
 	if got := SplitCSV(" a, , b ,c "); len(got) != 3 || got[0] != "a" || got[2] != "c" {
 		t.Fatalf("unexpected SplitCSV output: %v", got)
 	}
+
+	// ActionConfigSync dynamically toggles global Edge WAF off/on at runtime.
+	wafOff := false
+	cfgOut := HandleAction(protocol.ActionConfigSync, []byte(`{"enable_waf":false}`), srv)
+	if string(cfgOut) != `{"config_synced":true}` {
+		t.Fatalf("unexpected config sync output: %s", cfgOut)
+	}
+	_ = wafOff
+	wafProbe := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/?q=union%20select%201", nil)
+	wafProbe.RemoteAddr = "192.0.2.99:5555"
+	wafRec := httptest.NewRecorder()
+	srv.ServeHTTP(wafRec, wafProbe)
+	if wafRec.Code == http.StatusForbidden {
+		t.Fatalf("expected global WAF disabled via config_sync, got 403")
+	}
+	_ = HandleAction(protocol.ActionConfigSync, []byte(`{"enable_waf":true}`), srv)
+	wafRec2 := httptest.NewRecorder()
+	srv.ServeHTTP(wafRec2, wafProbe)
+	if wafRec2.Code != http.StatusForbidden {
+		t.Fatalf("expected global WAF re-enabled via config_sync, got %d", wafRec2.Code)
+	}
 }

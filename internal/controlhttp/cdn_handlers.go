@@ -248,6 +248,70 @@ func (s *Server) handleSecurityBans(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const edgeGlobalConfigKey = "edge_global_config"
+
+func (s *Server) configStore() (storage.ConfigStore, bool) {
+	cs, ok := s.store.(storage.ConfigStore)
+	return cs, ok
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	cs, ok := s.configStore()
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "config store not supported"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	raw, found, err := cs.GetConfig(ctx, edgeGlobalConfigKey)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !found || raw == "" {
+		writeJSON(w, http.StatusOK, protocol.EdgeConfigPayload{})
+		return
+	}
+	var cfg protocol.EdgeConfigPayload
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	if s.broadcaster == nil && s.scheduler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broadcaster unavailable"})
+		return
+	}
+	var req protocol.EdgeConfigPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	if err := s.policy.Authorize("cdn", protocol.ActionConfigSync); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if cs, ok := s.configStore(); ok {
+		if err := cs.UpsertConfig(ctx, edgeGlobalConfigKey, string(raw)); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	delivered, _ := s.broadcastAction(ctx, protocol.ActionConfigSync, raw)
+	_ = s.store.LogAudit(ctx, "master", protocol.ActionConfigSync, "ok", string(raw))
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "synced", "delivered": delivered})
+}
+
 func (s *Server) handleListEdges(w http.ResponseWriter, r *http.Request) {
 	cs, ok := s.cdnStore()
 	if !ok {

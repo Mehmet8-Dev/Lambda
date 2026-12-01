@@ -36,6 +36,15 @@ type SecuritySyncPayload struct {
 	BlockedIPs []string `json:"blocked_ips"`
 }
 
+// EdgeConfigPayload carries dynamic global Edge runtime policy updates pushed via config_sync.
+type EdgeConfigPayload struct {
+	EnableWAF         *bool    `json:"enable_waf,omitempty"`
+	RateLimitRPS      *float64 `json:"rate_limit_rps,omitempty"`
+	RateLimitBurst    *int     `json:"rate_limit_burst,omitempty"`
+	MaxURILength      *int     `json:"max_uri_length,omitempty"`
+	BlockedUserAgents []string `json:"blocked_user_agents,omitempty"`
+}
+
 // PurgeRequest instructs edge nodes to invalidate exact keys or path prefixes.
 type PurgeRequest struct {
 	Host string `json:"host"`

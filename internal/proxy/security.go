@@ -62,6 +62,7 @@ type InspectionResult struct {
 // SecurityGuard enforces cluster-scaled rate limiting, IP/CIDR blocklists, and
 // per-origin configurable WAF inspection (URL, query, headers, and request body).
 type SecurityGuard struct {
+	cfgMu        sync.RWMutex
 	cfg          SecurityConfig
 	blockedNets  []*net.IPNet
 	blockedExact []net.IP
@@ -135,6 +136,37 @@ func (g *SecurityGuard) SetActiveEdges(n int) {
 	g.activeEdges.Store(int64(n))
 }
 
+// UpdateRuntimeConfig applies dynamic cluster-wide config_sync overrides safely.
+func (g *SecurityGuard) UpdateRuntimeConfig(p protocol.EdgeConfigPayload) {
+	if g == nil {
+		return
+	}
+	g.cfgMu.Lock()
+	defer g.cfgMu.Unlock()
+	if p.EnableWAF != nil {
+		g.cfg.EnableWAF = *p.EnableWAF
+	}
+	if p.RateLimitRPS != nil {
+		g.cfg.RateLimitRPS = *p.RateLimitRPS
+		if p.RateLimitBurst == nil && *p.RateLimitRPS > 0 && g.cfg.RateLimitBurst <= 0 {
+			burst := int(*p.RateLimitRPS) * 2
+			if burst < 1 {
+				burst = 1
+			}
+			g.cfg.RateLimitBurst = burst
+		}
+	}
+	if p.RateLimitBurst != nil {
+		g.cfg.RateLimitBurst = *p.RateLimitBurst
+	}
+	if p.MaxURILength != nil && *p.MaxURILength > 0 {
+		g.cfg.MaxURILength = *p.MaxURILength
+	}
+	if p.BlockedUserAgents != nil {
+		g.cfg.BlockedUserAgents = append([]string(nil), p.BlockedUserAgents...)
+	}
+}
+
 // Inspect evaluates global Edge security rules (without an OriginRule override).
 func (g *SecurityGuard) Inspect(r *http.Request) (string, int, bool) {
 	res := g.InspectWithRule(r, nil)
@@ -152,7 +184,14 @@ func (g *SecurityGuard) InspectWithRule(r *http.Request, rule *protocol.OriginRu
 		return InspectionResult{Allowed: false, RuleID: "ip-blocklist", StatusCode: http.StatusForbidden}
 	}
 
+	g.cfgMu.RLock()
 	wafEnabled := g.cfg.EnableWAF
+	globalRPS := g.cfg.RateLimitRPS
+	globalBurst := g.cfg.RateLimitBurst
+	maxURILen := g.cfg.MaxURILength
+	blockedUAs := append([]string(nil), g.cfg.BlockedUserAgents...)
+	g.cfgMu.RUnlock()
+
 	detectOnly := false
 	inspectBody := false
 	var disabled map[string]struct{}
@@ -177,7 +216,7 @@ func (g *SecurityGuard) InspectWithRule(r *http.Request, rule *protocol.OriginRu
 
 	var detectedRule string
 	if wafEnabled {
-		if ruleID, code, ok := g.inspectWAF(r, inspectBody, disabled); !ok {
+		if ruleID, code, ok := g.inspectWAF(r, inspectBody, disabled, maxURILen, blockedUAs); !ok {
 			if !detectOnly {
 				return InspectionResult{Allowed: false, RuleID: ruleID, StatusCode: code}
 			}
@@ -185,7 +224,7 @@ func (g *SecurityGuard) InspectWithRule(r *http.Request, rule *protocol.OriginRu
 		}
 	}
 
-	rps, burst, bucketScope := g.effectiveRateLimit(rule)
+	rps, burst, bucketScope := effectiveRateLimit(rule, globalRPS, globalBurst, g.activeEdges.Load())
 	if rps > 0 && clientIPStr != "" {
 		limiterKey := bucketScope + "|" + clientIPStr
 		if !g.allowIP(limiterKey, rps, burst) {
@@ -199,9 +238,9 @@ func (g *SecurityGuard) InspectWithRule(r *http.Request, rule *protocol.OriginRu
 	}
 }
 
-func (g *SecurityGuard) effectiveRateLimit(rule *protocol.OriginRule) (rps float64, burst int, scope string) {
+func effectiveRateLimit(rule *protocol.OriginRule, globalRPS float64, globalBurst int, activeEdges int64) (rps float64, burst int, scope string) {
 	if rule != nil && rule.ClusterRateLimitRPS > 0 {
-		edges := float64(g.activeEdges.Load())
+		edges := float64(activeEdges)
 		if edges < 1 {
 			edges = 1
 		}
@@ -215,7 +254,7 @@ func (g *SecurityGuard) effectiveRateLimit(rule *protocol.OriginRule) (rps float
 		}
 		return rps, burst, "host:" + rule.Host
 	}
-	return g.cfg.RateLimitRPS, g.cfg.RateLimitBurst, "global"
+	return globalRPS, globalBurst, "global"
 }
 
 func (g *SecurityGuard) isBlockedIP(ip net.IP) bool {
@@ -303,7 +342,7 @@ func (g *SecurityGuard) limiterCount() int {
 	return total
 }
 
-func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled map[string]struct{}) (string, int, bool) {
+func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled map[string]struct{}, maxURILen int, blockedUAs []string) (string, int, bool) {
 	isDisabled := func(ruleID string) bool {
 		if len(disabled) == 0 {
 			return false
@@ -316,13 +355,13 @@ func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled m
 	if rawURI == "" && r.URL != nil {
 		rawURI = r.URL.RequestURI()
 	}
-	if !isDisabled("waf-uri-too-long") && len(rawURI) > g.cfg.MaxURILength {
+	if !isDisabled("waf-uri-too-long") && len(rawURI) > maxURILen {
 		return "waf-uri-too-long", http.StatusRequestURITooLong, false
 	}
 
 	if !isDisabled("waf-blocked-ua") {
 		ua := strings.ToLower(r.UserAgent())
-		for _, blockedUA := range g.cfg.BlockedUserAgents {
+		for _, blockedUA := range blockedUAs {
 			b := strings.ToLower(strings.TrimSpace(blockedUA))
 			if b != "" && strings.Contains(ua, b) {
 				return "waf-blocked-ua", http.StatusForbidden, false

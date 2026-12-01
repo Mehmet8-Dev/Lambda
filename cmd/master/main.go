@@ -221,6 +221,11 @@ func main() {
 						broker.Publish(*banEnv)
 					}
 				}
+				if cfgRaw, found, err := store.GetConfig(ctx, "edge_global_config"); err == nil && found && cfgRaw != "" {
+					cfgEnv := protocol.NewEnvelope(protocol.TypeTask, "master", "slave."+slaveID, []byte(cfgRaw))
+					cfgEnv.Headers = map[string]string{"action": protocol.ActionConfigSync}
+					broker.Publish(*cfgEnv)
+				}
 			case protocol.TypeHearthbeat:
 				exporter.HeartbeatsTotal.Add(1)
 				if err := tracker.OnHeartbeat(ctx, slaveID); err != nil {

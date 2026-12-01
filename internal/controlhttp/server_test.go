@@ -19,12 +19,13 @@ import (
 )
 
 type mockStore struct {
-	slaves     []storage.SlaveRecord
-	tasks      map[string]storage.TaskDetail
-	origins    map[string]protocol.OriginRule
-	edges      []protocol.EdgeNodeInfo
-	bannedIPs  []string
-	pgErr      error
+	slaves    []storage.SlaveRecord
+	tasks     map[string]storage.TaskDetail
+	origins   map[string]protocol.OriginRule
+	edges     []protocol.EdgeNodeInfo
+	bannedIPs []string
+	configs   map[string]string
+	pgErr     error
 }
 
 func (m *mockStore) Migrate(context.Context) error                     { return nil }
@@ -121,6 +122,19 @@ func (m *mockStore) ReplaceSecurityBans(_ context.Context, ips []string) error {
 
 func (m *mockStore) ListSecurityBans(context.Context) ([]string, error) {
 	return append([]string(nil), m.bannedIPs...), nil
+}
+
+func (m *mockStore) UpsertConfig(_ context.Context, key, val string) error {
+	if m.configs == nil {
+		m.configs = make(map[string]string)
+	}
+	m.configs[key] = val
+	return nil
+}
+
+func (m *mockStore) GetConfig(_ context.Context, key string) (string, bool, error) {
+	v, ok := m.configs[key]
+	return v, ok, nil
 }
 
 func newTestMux(store storage.Store) *http.ServeMux {
@@ -333,7 +347,7 @@ func TestFollowerBroadcasterPurgeAndSecurityBans(t *testing.T) {
 	broker.Register(sess)
 	defer broker.Unregister(sess)
 
-	policy := authorization.NewPolicy(protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionSecuritySync)
+	policy := authorization.NewPolicy(protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionSecuritySync, protocol.ActionConfigSync)
 	mux := http.NewServeMux()
 	NewServer(store, policy).
 		WithBearerToken("test-token").
@@ -367,5 +381,25 @@ func TestFollowerBroadcasterPurgeAndSecurityBans(t *testing.T) {
 	mux.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid IP/CIDR, got %d", badRec.Code)
+	}
+
+	// Verify /api/v1/config persistence + config_sync broadcast.
+	cfgPut := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewBufferString(`{"enable_waf":false,"max_uri_length":4096}`))
+	authorize(cfgPut)
+	cfgPutRec := httptest.NewRecorder()
+	mux.ServeHTTP(cfgPutRec, cfgPut)
+	if cfgPutRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on config put, got %d: %s", cfgPutRec.Code, cfgPutRec.Body.String())
+	}
+	cfgEnv := <-sess.SendCh
+	if cfgEnv.Headers["action"] != protocol.ActionConfigSync {
+		t.Fatalf("expected config_sync broadcast, got %+v", cfgEnv.Headers)
+	}
+	cfgGet := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	authorize(cfgGet)
+	cfgGetRec := httptest.NewRecorder()
+	mux.ServeHTTP(cfgGetRec, cfgGet)
+	if cfgGetRec.Code != http.StatusOK || !bytes.Contains(cfgGetRec.Body.Bytes(), []byte(`"max_uri_length":4096`)) {
+		t.Fatalf("expected persisted config, code=%d body=%s", cfgGetRec.Code, cfgGetRec.Body.String())
 	}
 }

@@ -328,6 +328,10 @@ func (e *EdgeServer) UpdateSecurityBans(payload protocol.SecuritySyncPayload) {
 	e.guard.SetClusterBlockedIPs(payload.BlockedIPs)
 }
 
+func (e *EdgeServer) UpdateConfig(payload protocol.EdgeConfigPayload) {
+	e.guard.UpdateRuntimeConfig(payload)
+}
+
 func (e *EdgeServer) HandlePurge(req protocol.PurgeRequest) int {
 	host := normalizeHost(req.Host)
 	switch strings.ToLower(req.Mode) {

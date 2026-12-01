@@ -402,6 +402,15 @@ func HandleAction(action string, payload []byte, edgeSrv *proxy.EdgeServer) []by
 			}
 		}
 		return []byte(`{"blocked_ips":0}`)
+	case protocol.ActionConfigSync:
+		if edgeSrv != nil && len(payload) > 0 {
+			var cfg protocol.EdgeConfigPayload
+			if err := json.Unmarshal(payload, &cfg); err == nil {
+				edgeSrv.UpdateConfig(cfg)
+				return []byte(`{"config_synced":true}`)
+			}
+		}
+		return []byte(`{"config_synced":false}`)
 	case "ping":
 		return []byte("pong")
 	case "health_check":

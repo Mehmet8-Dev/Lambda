@@ -63,6 +63,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/purge", s.requireAuth(http.HandlerFunc(s.handlePurge)))
 	mux.Handle("GET /api/v1/security/bans", s.requireAuth(http.HandlerFunc(s.handleListSecurityBans)))
 	mux.Handle("POST /api/v1/security/bans", s.requireAuth(http.HandlerFunc(s.handleSecurityBans)))
+	mux.Handle("GET /api/v1/config", s.requireAuth(http.HandlerFunc(s.handleGetConfig)))
+	mux.Handle("PUT /api/v1/config", s.requireAuth(http.HandlerFunc(s.handlePutConfig)))
 	mux.Handle("GET /api/v1/edges", s.requireAuth(http.HandlerFunc(s.handleListEdges)))
 }
 
