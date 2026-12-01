@@ -245,13 +245,24 @@ func (r *Runtime) Run(ctx context.Context) error {
 		defer r.cacheStore.Close()
 	}
 
+	fastAttempts := 0
 	for ctx.Err() == nil {
+		sessionStart := time.Now()
 		if err := r.runSession(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("[slave] session ended: %v", err)
 		}
 		if ctx.Err() != nil {
 			break
 		}
+		// If the session was established for >= 2s, reset fast-failover streak.
+		if time.Since(sessionStart) >= 2*time.Second {
+			fastAttempts = 0
+		}
+		if masterCount := len(r.MasterAddrs()); masterCount > 1 && fastAttempts < masterCount-1 {
+			fastAttempts++
+			continue
+		}
+		fastAttempts = 0
 		if err := r.backoff.Wait(ctx); err != nil {
 			break
 		}

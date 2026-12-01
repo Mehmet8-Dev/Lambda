@@ -125,7 +125,7 @@ func main() {
 		}
 	}
 
-	seedInputs := append(discoveredMasters, *mastersCSV, *target)
+	seedInputs := append([]string{*target, *mastersCSV}, discoveredMasters...)
 	sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	resolvedMasters, srvErr := discovery.ResolveMasterSeeds(sCtx, seedInputs, *discoverySRV)
 	sCancel()
