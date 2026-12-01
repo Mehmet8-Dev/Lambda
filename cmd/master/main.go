@@ -192,7 +192,7 @@ func main() {
 					log.Printf("[master] register db error slave=%s: %v", slaveID, err)
 					return
 				}
-				_ = store.UpsertEdgePeer(
+				if err := store.UpsertEdgePeer(
 					ctx,
 					slaveID,
 					peerAddr,
@@ -201,7 +201,9 @@ func main() {
 					env.Headers["edge_http_addr"],
 					env.Headers["edge_quic_addr"],
 					env.Headers["edge_p2p_addr"],
-				)
+				); err != nil {
+					log.Printf("[master] upsert edge peer error slave=%s: %v", slaveID, err)
+				}
 				_ = store.LogAudit(ctx, slaveID, "register", "ok", peerAddr)
 
 				publishPeers()
@@ -210,6 +212,13 @@ func main() {
 						syncEnv := protocol.NewEnvelope(protocol.TypeTask, "master", "slave."+slaveID, raw)
 						syncEnv.Headers = map[string]string{"action": protocol.ActionOriginSync}
 						broker.Publish(*syncEnv)
+					}
+				}
+				if bans, err := store.ListSecurityBans(ctx); err == nil && len(bans) > 0 {
+					if raw, err := json.Marshal(protocol.SecuritySyncPayload{BlockedIPs: bans}); err == nil {
+						banEnv := protocol.NewEnvelope(protocol.TypeTask, "master", "slave."+slaveID, raw)
+						banEnv.Headers = map[string]string{"action": protocol.ActionSecuritySync}
+						broker.Publish(*banEnv)
 					}
 				}
 			case protocol.TypeHearthbeat:

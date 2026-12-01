@@ -351,4 +351,21 @@ func TestFollowerBroadcasterPurgeAndSecurityBans(t *testing.T) {
 	if env.Headers["action"] != protocol.ActionSecuritySync {
 		t.Fatalf("expected security_sync action, got %+v", env.Headers)
 	}
+
+	// Verify persisted bans via GET and invalid CIDR rejection.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/security/bans", nil)
+	authorize(getReq)
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK || len(store.bannedIPs) != 1 || store.bannedIPs[0] != "203.0.113.9" {
+		t.Fatalf("expected persisted ban 203.0.113.9, code=%d bans=%v", getRec.Code, store.bannedIPs)
+	}
+
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/security/bans", bytes.NewBufferString(`{"blocked_ips":["not-an-ip"]}`))
+	authorize(badReq)
+	badRec := httptest.NewRecorder()
+	mux.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid IP/CIDR, got %d", badRec.Code)
+	}
 }

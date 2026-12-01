@@ -3,6 +3,7 @@ package controlhttp
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -178,6 +179,25 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListSecurityBans(w http.ResponseWriter, r *http.Request) {
+	cs, ok := s.cdnStore()
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "cdn store not supported"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	bans, err := cs.ListSecurityBans(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if bans == nil {
+		bans = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"blocked_ips": bans})
+}
+
 func (s *Server) handleSecurityBans(w http.ResponseWriter, r *http.Request) {
 	if s.broadcaster == nil && s.scheduler == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broadcaster unavailable"})
@@ -188,17 +208,37 @@ func (s *Server) handleSecurityBans(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 		return
 	}
+	cleaned := make([]string, 0, len(req.BlockedIPs))
+	for _, rawIP := range req.BlockedIPs {
+		entry := strings.TrimSpace(rawIP)
+		if entry == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(entry); err != nil && net.ParseIP(entry) == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid IP or CIDR: " + entry})
+			return
+		}
+		cleaned = append(cleaned, entry)
+	}
+	req.BlockedIPs = cleaned
+
 	if err := s.policy.Authorize("cdn", protocol.ActionSecuritySync); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if cs, ok := s.cdnStore(); ok {
+		if err := cs.ReplaceSecurityBans(ctx, req.BlockedIPs); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	raw, err := json.Marshal(req)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	defer cancel()
 	delivered, _ := s.broadcastAction(ctx, protocol.ActionSecuritySync, raw)
 	_ = s.store.LogAudit(ctx, "master", protocol.ActionSecuritySync, "ok", strings.Join(req.BlockedIPs, ","))
 	writeJSON(w, http.StatusAccepted, map[string]any{
