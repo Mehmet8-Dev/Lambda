@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
 	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
@@ -13,10 +15,14 @@ import (
 
 type cdnMockStore struct {
 	storage.Store
-	edges []protocol.EdgeNodeInfo
+	edges   []protocol.EdgeNodeInfo
+	queries atomic.Int32
 }
 
-func (c *cdnMockStore) QueryPGStats(context.Context) (int, int64, error) { return 2, 0, nil }
+func (c *cdnMockStore) QueryPGStats(context.Context) (int, int64, error) {
+	c.queries.Add(1)
+	return 2, 0, nil
+}
 func (c *cdnMockStore) UpsertOrigin(context.Context, protocol.OriginRule) error {
 	return nil
 }
@@ -74,5 +80,14 @@ func TestExporterServeHTTP(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing metric %q in body:\n%s", want, body)
 		}
+	}
+
+	// Second scrape within cache TTL reuses DB snapshot without extra DB query.
+	ms := exp.store.(*cdnMockStore)
+	before := ms.queries.Load()
+	rec2 := httptest.NewRecorder()
+	exp.WithCacheTTL(5 * time.Second).ServeHTTP(rec2, req)
+	if ms.queries.Load() != before {
+		t.Fatalf("expected cached DB snapshot on rapid second scrape, queries=%d->%d", before, ms.queries.Load())
 	}
 }

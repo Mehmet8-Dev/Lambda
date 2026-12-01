@@ -53,3 +53,25 @@ func TestHeartbeatRateLimit(t *testing.T) {
 		t.Fatal("expected at least one ErrRateLimited on burst")
 	}
 }
+
+func TestHeartbeatSweeperTriggersOnStale(t *testing.T) {
+	ms := &mockStore{staleCount: 2}
+	tr := NewHeartbeatTracker(ms, 40*time.Millisecond)
+	called := make(chan struct{}, 4)
+	tr.OnStale = func() {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tr.StartSweeper(ctx, 15*time.Millisecond)
+
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("expected StartSweeper to invoke OnStale")
+	}
+}
