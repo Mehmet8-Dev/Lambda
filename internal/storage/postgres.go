@@ -398,6 +398,7 @@ func (s *PostgresStore) AcquireLeadership(ctx context.Context, id string) (bool,
 		return false, nil
 	}
 	if _, err := conn.ExecContext(ctx, `UPDATE masters SET is_leader = (id = $1) WHERE status = 'online'`, id); err != nil {
+		_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, leaderLockID)
 		conn.Close()
 		return false, err
 	}
@@ -417,11 +418,15 @@ func (s *PostgresStore) ReleaseLeadership(ctx context.Context, id string) error 
 		targetID = s.leaderID
 	}
 	_, err := s.leaderConn.ExecContext(ctx, `UPDATE masters SET is_leader = FALSE WHERE id = $1`, targetID)
+	_, unlockErr := s.leaderConn.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, leaderLockID)
 	closeErr := s.leaderConn.Close()
 	s.leaderConn = nil
 	s.leaderID = ""
 	if err != nil {
 		return err
+	}
+	if unlockErr != nil {
+		return unlockErr
 	}
 	return closeErr
 }
