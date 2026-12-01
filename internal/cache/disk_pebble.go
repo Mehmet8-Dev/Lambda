@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,10 +31,11 @@ type diskPebbleStore struct {
 	blobDir  string
 	maxBytes int64
 
-	mu        sync.Mutex
+	mu         sync.Mutex
 	totalBytes int64
 	totalObjs  int64
 	seq        uint64
+	gen        atomic.Uint64
 	evictions  atomic.Uint64
 }
 
@@ -57,6 +59,7 @@ func openDiskPebbleStore(dir string, maxBytes int64) (*diskPebbleStore, error) {
 		blobDir:  blobDir,
 		maxBytes: maxBytes,
 	}
+	ds.gen.Store(uint64(time.Now().UnixNano()))
 	if err := ds.recoverStats(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -84,6 +87,7 @@ func (d *diskPebbleStore) recoverStats() error {
 
 	var bytesTotal, objsTotal int64
 	var maxSeq uint64
+	activeFiles := make(map[string]struct{})
 	for iter.First(); iter.Valid(); iter.Next() {
 		var rec diskRecord
 		if json.Unmarshal(iter.Value(), &rec) != nil {
@@ -94,6 +98,9 @@ func (d *diskPebbleStore) recoverStats() error {
 		if rec.Seq > maxSeq {
 			maxSeq = rec.Seq
 		}
+		if rec.HashName != "" {
+			activeFiles[rec.HashName+".body"] = struct{}{}
+		}
 	}
 	if err := iter.Error(); err != nil {
 		return err
@@ -101,7 +108,28 @@ func (d *diskPebbleStore) recoverStats() error {
 	d.totalBytes = bytesTotal
 	d.totalObjs = objsTotal
 	d.seq = maxSeq
+	d.cleanupOrphanBlobs(activeFiles)
 	return nil
+}
+
+func (d *diskPebbleStore) cleanupOrphanBlobs(activeFiles map[string]struct{}) {
+	entries, err := os.ReadDir(d.blobDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if _, keep := activeFiles[name]; !keep {
+			_ = os.Remove(filepath.Join(d.blobDir, name))
+		}
+	}
+}
+
+func (d *diskPebbleStore) nextBlobName(cacheKey string) string {
+	return fmt.Sprintf("%s.%d", hashKey(cacheKey), d.gen.Add(1))
 }
 
 func (d *diskPebbleStore) Get(key string, now time.Time) (LookupResult, bool) {
@@ -151,8 +179,8 @@ func (d *diskPebbleStore) PutBytes(entry Entry, body []byte) error {
 	if int64(len(body)) > d.maxBytes {
 		return ErrObjectTooLarge
 	}
-	hashName := hashKey(entry.Key)
-	tmp, err := os.CreateTemp(d.blobDir, hashName+".body.*")
+	blobName := d.nextBlobName(entry.Key)
+	tmp, err := os.CreateTemp(d.blobDir, blobName+".tmp.*")
 	if err != nil {
 		return err
 	}
@@ -166,13 +194,13 @@ func (d *diskPebbleStore) PutBytes(entry Entry, body []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	bodyPath := d.blobPath(hashName)
+	bodyPath := d.blobPath(blobName)
 	if err := os.Rename(tmpName, bodyPath); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
 	entry.Size = int64(len(body))
-	if err := d.commitRecord(entry, hashName); err != nil {
+	if err := d.commitRecord(entry, blobName); err != nil {
 		_ = os.Remove(bodyPath)
 		return err
 	}
@@ -180,8 +208,8 @@ func (d *diskPebbleStore) PutBytes(entry Entry, body []byte) error {
 }
 
 func (d *diskPebbleStore) PutStream(entry Entry, r io.Reader, limit int64, tee io.Writer) (Entry, func() (io.ReadSeekCloser, error), error) {
-	hashName := hashKey(entry.Key)
-	tmp, err := os.CreateTemp(d.blobDir, hashName+".body.*")
+	blobName := d.nextBlobName(entry.Key)
+	tmp, err := os.CreateTemp(d.blobDir, blobName+".tmp.*")
 	if err != nil {
 		return Entry{}, nil, err
 	}
@@ -211,12 +239,12 @@ func (d *diskPebbleStore) PutStream(entry Entry, r io.Reader, limit int64, tee i
 	}
 
 	entry.Size = written
-	bodyPath := d.blobPath(hashName)
+	bodyPath := d.blobPath(blobName)
 	if err := os.Rename(tmpName, bodyPath); err != nil {
 		_ = os.Remove(tmpName)
 		return Entry{}, nil, err
 	}
-	if err := d.commitRecord(entry, hashName); err != nil {
+	if err := d.commitRecord(entry, blobName); err != nil {
 		_ = os.Remove(bodyPath)
 		return Entry{}, nil, err
 	}
@@ -235,6 +263,9 @@ func (d *diskPebbleStore) RefreshTTL(key string, expiresAt, staleUntil time.Time
 	rec.Entry.ExpiresAt = expiresAt
 	rec.Entry.StaleUntil = staleUntil
 	if len(updatedHeaders) > 0 {
+		if rec.Entry.Headers == nil {
+			rec.Entry.Headers = make(http.Header)
+		}
 		mergeHeaders(rec.Entry.Headers, updatedHeaders)
 	}
 	d.seq++
@@ -305,9 +336,13 @@ func (d *diskPebbleStore) commitRecord(entry Entry, hashName string) error {
 	b := d.db.NewBatch()
 	defer b.Close()
 
+	var prevHash string
+	var prevSize int64
+	var hadPrev bool
 	if prev, ok, err := d.getRecordLocked(entry.Key); err == nil && ok {
-		d.totalBytes -= prev.Entry.Size
-		d.totalObjs--
+		hadPrev = true
+		prevHash = prev.HashName
+		prevSize = prev.Entry.Size
 		_ = b.Delete(lruKey(prev.Seq, prev.Entry.Key), nil)
 		_ = b.Delete(hostIndexKey(prev.Entry.Host, prev.Entry.Path, prev.Entry.Key), nil)
 	}
@@ -325,6 +360,13 @@ func (d *diskPebbleStore) commitRecord(entry Entry, hashName string) error {
 		return err
 	}
 
+	if hadPrev {
+		d.totalBytes -= prevSize
+		d.totalObjs--
+		if prevHash != "" && prevHash != hashName {
+			_ = os.Remove(d.blobPath(prevHash))
+		}
+	}
 	d.totalBytes += entryCopy.Size
 	d.totalObjs++
 	d.evictIfNeededLocked(entry.Key)

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -381,5 +383,72 @@ func TestPurgeWithPipeDelimiterInPath(t *testing.T) {
 	}
 	if _, ok := st.Get(k); ok {
 		t.Fatal("expected pipe-containing entry to be absent after purge")
+	}
+}
+
+func TestDiskOrphanBlobCleanupAndGenerationSafety(t *testing.T) {
+	now := time.Now()
+	diskDir := t.TempDir()
+	st, err := NewStore(Config{
+		MaxMemoryBytes:       1024,
+		MemoryObjectMaxBytes: 16,
+		MaxDiskBytes:         64 * 1024,
+		DiskDir:              diskDir,
+		Now:                  func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	k := BuildKey("GET", "cdn.test", "/gen.bin", "identity")
+	_ = st.Put(Entry{Key: k, Host: "cdn.test", Path: "/gen.bin", StatusCode: 200, ExpiresAt: now.Add(time.Minute)}, bytes.Repeat([]byte("A"), 32))
+	res1, ok := st.Get(k)
+	if !ok {
+		t.Fatal("expected first generation present")
+	}
+	rc1, err := res1.OpenReader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc1.Close()
+
+	// Overwrite with generation 2 while rc1 is still open.
+	_ = st.Put(Entry{Key: k, Host: "cdn.test", Path: "/gen.bin", StatusCode: 200, ExpiresAt: now.Add(time.Minute)}, bytes.Repeat([]byte("B"), 32))
+	got1, _ := io.ReadAll(rc1)
+	if !bytes.Equal(got1, bytes.Repeat([]byte("A"), 32)) {
+		t.Fatalf("expected open generation 1 reader to see intact A bytes")
+	}
+
+	// Plant orphan temp & stale files before reopen.
+	orphan := filepath.Join(diskDir, "blobs", "orphan.tmp.123")
+	if err := os.WriteFile(orphan, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	st2, err := NewStore(Config{
+		MaxMemoryBytes:       1024,
+		MemoryObjectMaxBytes: 16,
+		MaxDiskBytes:         64 * 1024,
+		DiskDir:              diskDir,
+		Now:                  func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan temp file removed on reopen, err=%v", err)
+	}
+	res2, ok := st2.Get(k)
+	if !ok {
+		t.Fatal("expected generation 2 entry preserved after reopen")
+	}
+	rc2, _ := res2.OpenReader()
+	got2, _ := io.ReadAll(rc2)
+	rc2.Close()
+	if !bytes.Equal(got2, bytes.Repeat([]byte("B"), 32)) {
+		t.Fatalf("expected generation 2 bytes B")
 	}
 }
