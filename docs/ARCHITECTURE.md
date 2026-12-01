@@ -59,9 +59,10 @@ Lambda separates cluster coordination (**Control Plane**) from user traffic deli
    * `internal/storage`: PostgreSQL persistence, embedded migrations (`001`–`009`), advisory-lock leader election with automatic follower failover, persistent `security_bans`/`configs`, and `ClusterBus` (`LISTEN/NOTIFY` + reconnect catch-up).
    * `internal/telemetry`: Rate-limited heartbeat tracker (`1/s` sustained, `burst 3`), stale TTL sweeper, and `log/slog` configuration.
    * `internal/scheduler`: Bounded task worker pool, DB poller (`FOR UPDATE SKIP LOCKED`), and FNV-32a `HashRing`.
-   * `internal/controlhttp`: Bearer-protected REST API for tasks, shards, origins, purge, edge inventory, persistent security bans, and dynamic global Edge config.
+   * `internal/netguard`: Private/loopback/metadata IP SSRF blocklist (`ValidatePublicOriginURL`) and socket-level `net.Dialer.Control` DNS-rebinding guard (`NewOriginDialer`).
+   * `internal/controlhttp`: Bearer-protected REST API (with optional `-control-tls` / `-control-mtls` and `-block-private-origins`) for tasks, shards, origins, purge, edge inventory, persistent security bans, and dynamic global Edge config.
    * `internal/cache`: 64-shard RAM LRU, Pebble-backed disk metadata/LRU/null-framed host index, generation-safe disk blobs (`PutStream`), and HTTP caching policy (`Set-Cookie` protection, query normalization, `Vary`, bypass rules).
-   * `internal/proxy`: Edge HTTP/1.1 + HTTP/2 + HTTP/3 (`quic-go`) server, pooled Brotli/Gzip compression, mTLS P2P Origin Shield with `Vary` forwarding, SSRF-safe origin URL resolution, sharded bounded per-IP rate limiting, trusted-proxy XFF parsing, and WAF evasion normalization.
+   * `internal/proxy`: Edge HTTP/1.1 + HTTP/2 + HTTP/3 (`quic-go`) server, pooled Brotli/Gzip compression, mTLS P2P Origin Shield with `Vary` forwarding, per-origin passive circuit breaker + `STALE-ERROR` fallback, SSRF-safe origin URL resolution + dialer guard, sharded bounded per-IP rate limiting, trusted-proxy XFF parsing, and compiled RE2 WAF engine with anomaly scoring.
    * `internal/routing`: Health/RTT probing, pre-parsed CIDR region/load scoring, GeoDNS server (`miekg/dns`, `A`/`AAAA`/`CNAME`), and L7 HTTP redirect/proxy handler.
    * `internal/metrics`: Prometheus text exposition for Control Plane (with short DB scrape TTL cache) and per-Edge CDN counters + request latency histograms.
 3. **Shared Contracts (`pkg/protocol/`):**

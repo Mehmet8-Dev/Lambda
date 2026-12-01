@@ -29,7 +29,7 @@ Defined in [api/control/v1/control.proto](file:///home/mehmet/Lambda/api/control
 
 ### CDN Broadcast Actions (`Type = TASK`, `Topic = all`)
 
-1. **`origin_sync`:** Payload is `[]protocol.OriginRule`. Updates host routing, TTL, query-stripping, `Vary`, cookie safety, rate limits, and WAF overrides in memory on every connected Edge.
+1. **`origin_sync`:** Payload is `[]protocol.OriginRule`. Updates host routing, TTL, query-stripping, `Vary`, cookie safety, rate limits, compiled RE2 WAF overrides (`waf_mode`, `disabled_waf_rules`, `waf_inspect_body`, `waf_score_threshold`, `custom_waf_rules`), and policy state in memory on every connected Edge.
 2. **`purge_cache`:** Payload is `protocol.PurgeRequest` (`{"host":"...", "mode":"exact|prefix", "path":"..."}`). Purges matching entries from both the 64-shard RAM LRU and Pebble disk store.
 3. **`security_sync`:** Payload is `protocol.SecuritySyncPayload` (`{"blocked_ips":["..."]}`). Persisted in `security_bans`, distributed across all Edges immediately, and synced automatically to late-joining Edges upon `REGISTER`.
 4. **`config_sync`:** Payload is `protocol.EdgeConfigPayload` (`enable_waf`, `rate_limit_rps`, `rate_limit_burst`, `max_uri_length`, `blocked_user_agents`). Persisted in `configs` and synced dynamically across connected and newly registered Edges.

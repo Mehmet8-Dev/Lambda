@@ -35,6 +35,10 @@ services:
       - -db-primary=postgres://lambda:${LAMBDA_DB_PASSWORD:-change-me-in-prod}@postgres:5099/lambda?sslmode=disable
       - -control-token-file=/run/secrets/control-token
       - -payload-key-file=/run/secrets/payload-key
+      # Optional hardening flags when exposing Control API or onboarding untrusted Origins:
+      # - -control-tls
+      # - -control-mtls
+      # - -block-private-origins
       - -log-format=json
     ports:
       - "8443:8443"
