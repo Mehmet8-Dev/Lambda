@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync/atomic"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/connection"
@@ -52,4 +53,76 @@ func (e *Exporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	fmt.Fprintf(w, "# TYPE lambda_pg_stat_activity_connections gauge\nlambda_pg_stat_activity_connections %d\n", pgConns)
 	fmt.Fprintf(w, "# TYPE lambda_pg_replication_lag_bytes gauge\nlambda_pg_replication_lag_bytes %d\n", pgLag)
+
+	if cs, ok := e.store.(storage.CDNStore); ok && cs != nil {
+		if edges, err := cs.ListEdges(r.Context()); err == nil && len(edges) > 0 {
+			var totalHits, totalMisses, totalPeerHits, totalServed, totalOrigin uint64
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_cache_hits_total counter")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_cache_hits_total{%s} %d\n", lbl, edge.Telemetry.CacheHits)
+				totalHits += edge.Telemetry.CacheHits
+				totalMisses += edge.Telemetry.CacheMisses
+				totalPeerHits += edge.Telemetry.PeerHits
+				totalServed += edge.Telemetry.BytesServed
+				totalOrigin += edge.Telemetry.OriginBytes
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_cache_misses_total counter")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_cache_misses_total{%s} %d\n", lbl, edge.Telemetry.CacheMisses)
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_peer_hits_total counter")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_peer_hits_total{%s} %d\n", lbl, edge.Telemetry.PeerHits)
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_bytes_served_total counter")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_bytes_served_total{%s} %d\n", lbl, edge.Telemetry.BytesServed)
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_origin_bytes_total counter")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_origin_bytes_total{%s} %d\n", lbl, edge.Telemetry.OriginBytes)
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_active_connections gauge")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_active_connections{%s} %d\n", lbl, edge.Telemetry.ActiveConns)
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_cache_bytes gauge")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_cache_bytes{%s} %d\n", lbl, edge.Telemetry.CacheBytes)
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_rate_limited_total counter")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_rate_limited_total{%s} %d\n", lbl, edge.Telemetry.RateLimited)
+			}
+			fmt.Fprintln(w, "# TYPE lambda_cdn_edge_waf_blocked_total counter")
+			for _, edge := range edges {
+				lbl := fmt.Sprintf(`edge="%s",region="%s"`, escLabel(edge.ID), escLabel(edge.Telemetry.Region))
+				fmt.Fprintf(w, "lambda_cdn_edge_waf_blocked_total{%s} %d\n", lbl, edge.Telemetry.WAFBlocked)
+			}
+			hitRatio := 0.0
+			if totalReqs := totalHits + totalPeerHits + totalMisses; totalReqs > 0 {
+				hitRatio = float64(totalHits+totalPeerHits) / float64(totalReqs)
+			}
+			offloadRatio := 0.0
+			if totalServed > 0 && totalServed >= totalOrigin {
+				offloadRatio = float64(totalServed-totalOrigin) / float64(totalServed)
+			}
+			fmt.Fprintf(w, "# TYPE lambda_cdn_cache_hit_ratio gauge\nlambda_cdn_cache_hit_ratio %.6f\n", hitRatio)
+			fmt.Fprintf(w, "# TYPE lambda_cdn_origin_offload_ratio gauge\nlambda_cdn_origin_offload_ratio %.6f\n", offloadRatio)
+		}
+	}
+}
+
+func escLabel(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
+	v = strings.ReplaceAll(v, `"`, `\"`)
+	return v
 }

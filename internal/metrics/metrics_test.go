@@ -1,14 +1,53 @@
 package metrics
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Mehmet8-Dev/Lambda/internal/storage"
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
 
+type cdnMockStore struct {
+	storage.Store
+	edges []protocol.EdgeNodeInfo
+}
+
+func (c *cdnMockStore) QueryPGStats(context.Context) (int, int64, error) { return 2, 0, nil }
+func (c *cdnMockStore) UpsertOrigin(context.Context, protocol.OriginRule) error {
+	return nil
+}
+func (c *cdnMockStore) DeleteOrigin(context.Context, string) (bool, error)       { return true, nil }
+func (c *cdnMockStore) ListOrigins(context.Context) ([]protocol.OriginRule, error) { return nil, nil }
+func (c *cdnMockStore) UpsertEdgePeer(context.Context, string, string, string, string, string, string, string) error {
+	return nil
+}
+func (c *cdnMockStore) UpdateEdgeTelemetry(context.Context, string, protocol.EdgeTelemetry) error {
+	return nil
+}
+func (c *cdnMockStore) ListEdges(context.Context) ([]protocol.EdgeNodeInfo, error) {
+	return c.edges, nil
+}
+
 func TestExporterServeHTTP(t *testing.T) {
-	exp := NewExporter(nil)
+	exp := NewExporter(&cdnMockStore{
+		edges: []protocol.EdgeNodeInfo{{
+			ID: "edge-tr",
+			Telemetry: protocol.EdgeTelemetry{
+				Region:      "tr",
+				CacheHits:   90,
+				PeerHits:    5,
+				CacheMisses: 5,
+				RateLimited: 2,
+				WAFBlocked:  3,
+				BytesServed: 1000,
+				OriginBytes: 100,
+			},
+		}},
+	})
 	exp.HeartbeatsTotal.Add(42)
 	exp.TasksDispatched.Add(7)
 
@@ -24,6 +63,11 @@ func TestExporterServeHTTP(t *testing.T) {
 		"lambda_heartbeats_total 42",
 		"lambda_tasks_dispatched_total 7",
 		"lambda_goroutines ",
+		`lambda_cdn_edge_cache_hits_total{edge="edge-tr",region="tr"} 90`,
+		`lambda_cdn_edge_rate_limited_total{edge="edge-tr",region="tr"} 2`,
+		`lambda_cdn_edge_waf_blocked_total{edge="edge-tr",region="tr"} 3`,
+		"lambda_cdn_cache_hit_ratio 0.950000",
+		"lambda_cdn_origin_offload_ratio 0.900000",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing metric %q in body:\n%s", want, body)
