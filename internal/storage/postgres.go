@@ -48,10 +48,14 @@ type TaskDetail struct {
 }
 
 type PeerRecord struct {
-	SlaveID      string
-	Addr         string
-	Capabilities string
-	UpdatedAt    time.Time
+	SlaveID      string    `json:"SlaveID"`
+	Addr         string    `json:"Addr"`
+	Capabilities string    `json:"Capabilities"`
+	Region       string    `json:"region,omitempty"`
+	EdgeHTTPAddr string    `json:"edge_http_addr,omitempty"`
+	EdgeQUICAddr string    `json:"edge_quic_addr,omitempty"`
+	EdgeP2PAddr  string    `json:"edge_p2p_addr,omitempty"`
+	UpdatedAt    time.Time `json:"UpdatedAt"`
 }
 
 type MasterRecord struct {
@@ -325,7 +329,7 @@ SET addr = EXCLUDED.addr, capabilities = EXCLUDED.capabilities, updated_at = NOW
 
 func (s *PostgresStore) ListPeers(ctx context.Context) ([]PeerRecord, error) {
 	const q = `
-SELECT p.slave_id, p.addr, p.capabilities, p.updated_at
+SELECT p.slave_id, p.addr, p.capabilities, p.region, p.edge_http_addr, p.edge_quic_addr, p.edge_p2p_addr, p.updated_at
 FROM slave_peers p
 JOIN slaves s ON s.id = p.slave_id
 WHERE s.status = 'online'
@@ -340,7 +344,7 @@ ORDER BY p.updated_at DESC;`
 	var out []PeerRecord
 	for rows.Next() {
 		var r PeerRecord
-		if err := rows.Scan(&r.SlaveID, &r.Addr, &r.Capabilities, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.SlaveID, &r.Addr, &r.Capabilities, &r.Region, &r.EdgeHTTPAddr, &r.EdgeQUICAddr, &r.EdgeP2PAddr, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -430,6 +434,8 @@ func (s *PostgresStore) QueryPGStats(ctx context.Context) (int, int64, error) {
 	_ = s.primary.QueryRowContext(ctx, `SELECT COALESCE(MAX(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::BIGINT FROM pg_stat_replication`).Scan(&lagBytes)
 	return activeConns, lagBytes.Int64, nil
 }
+
+func (s *PostgresStore) PrimaryDB() *sql.DB { return s.primary }
 
 func (s *PostgresStore) Close() error {
 	_ = s.ReleaseLeadership(context.Background(), "")
