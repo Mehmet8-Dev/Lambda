@@ -1,0 +1,730 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Mehmet8-Dev/Lambda/internal/authentication"
+	"github.com/Mehmet8-Dev/Lambda/internal/cache"
+	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
+	"github.com/Mehmet8-Dev/Lambda/internal/storage"
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
+	"github.com/quic-go/quic-go/http3"
+)
+
+// EdgeConfig configures the Edge HTTP/1.1, HTTP/2, HTTP/3, ACME, Security, and P2P servers.
+type EdgeConfig struct {
+	ID                string
+	Region            string
+	HTTPAddr          string
+	QUICAddr          string
+	P2PAddr           string
+	AdvertiseHTTPAddr string
+	AdvertiseQUICAddr string
+	AdvertiseP2PAddr  string
+	EnableHTTP3       bool
+	EdgeTLS           *tls.Config
+	ACME              *authentication.ACMEManager
+	ACMEHTTPAddr      string
+	P2PServerTLS      *tls.Config
+	P2PClientTLS      *tls.Config
+	Security          SecurityConfig
+	MaxFetchBytes     int64
+	OriginTimeout     time.Duration
+	PeerTimeout       time.Duration
+}
+
+// EdgeServer serves external client traffic over HTTP/1.1, HTTP/2, and HTTP/3
+// backed by a multi-tier cache and consistent-hash P2P cooperative caching.
+type EdgeServer struct {
+	cfg   EdgeConfig
+	cache *cache.Store
+	guard *SecurityGuard
+
+	originMu sync.RWMutex
+	origins  map[string]protocol.OriginRule
+
+	peerMu   sync.RWMutex
+	peerMap  map[string]storage.PeerRecord
+	hashRing *scheduler.HashRing
+
+	originClient *http.Client
+	p2pClient    *http.Client
+
+	httpSrv  *http.Server
+	acmeSrv  *http.Server
+	h3Srv    *http3.Server
+	p2pSrv   *http.Server
+	httpLn   net.Listener
+	acmeLn   net.Listener
+	p2pLn    net.Listener
+	udpConn  net.PacketConn
+	httpAddr string
+	quicAddr string
+	quicPort string
+	p2pAddr  string
+
+	cacheHits   atomic.Uint64
+	cacheMisses atomic.Uint64
+	peerHits    atomic.Uint64
+	rateLimited atomic.Uint64
+	wafBlocked  atomic.Uint64
+	bytesServed atomic.Uint64
+	originBytes atomic.Uint64
+	activeConns atomic.Int64
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+}
+
+func NewEdgeServer(cfg EdgeConfig, store *cache.Store) *EdgeServer {
+	if cfg.MaxFetchBytes <= 0 {
+		if store != nil && store.HasDiskTier() {
+			cfg.MaxFetchBytes = 4 << 30 // 4 GiB default for disk-backed streaming
+		} else {
+			cfg.MaxFetchBytes = 64 << 20
+		}
+	}
+	if cfg.OriginTimeout <= 0 {
+		cfg.OriginTimeout = 30 * time.Second
+	}
+	if cfg.PeerTimeout <= 0 {
+		cfg.PeerTimeout = 5 * time.Second
+	}
+	if cfg.EdgeTLS == nil && cfg.ACME != nil {
+		cfg.EdgeTLS = cfg.ACME.TLSConfig()
+	}
+	var p2pClient *http.Client
+	if cfg.P2PClientTLS != nil {
+		p2pClient = &http.Client{
+			Timeout: cfg.PeerTimeout,
+			Transport: &http.Transport{
+				TLSClientConfig:     cfg.P2PClientTLS,
+				ForceAttemptHTTP2:   true,
+				MaxIdleConnsPerHost: 32,
+				IdleConnTimeout:     60 * time.Second,
+			},
+		}
+	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	return &EdgeServer{
+		cfg:     cfg,
+		cache:   store,
+		guard:   NewSecurityGuard(cfg.Security),
+		origins: make(map[string]protocol.OriginRule),
+		peerMap: make(map[string]storage.PeerRecord),
+		originClient: &http.Client{
+			Timeout: cfg.OriginTimeout,
+			Transport: &http.Transport{
+				MaxIdleConns:        128,
+				MaxIdleConnsPerHost: 32,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
+		p2pClient: p2pClient,
+		bgCtx:     bgCtx,
+		bgCancel:  bgCancel,
+	}
+}
+
+func (e *EdgeServer) Start() error {
+	var httpTLS, h3BaseTLS *tls.Config
+	if e.cfg.EdgeTLS != nil {
+		httpTLS = e.cfg.EdgeTLS.Clone()
+		h3BaseTLS = e.cfg.EdgeTLS.Clone()
+	}
+
+	if e.cfg.HTTPAddr != "" {
+		ln, err := net.Listen("tcp", e.cfg.HTTPAddr)
+		if err != nil {
+			return err
+		}
+		e.httpLn = ln
+		e.httpAddr = ln.Addr().String()
+		e.httpSrv = &http.Server{
+			Handler:           e,
+			TLSConfig:         httpTLS,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		go func() {
+			var err error
+			if httpTLS != nil {
+				err = e.httpSrv.ServeTLS(ln, "", "")
+			} else {
+				err = e.httpSrv.Serve(ln)
+			}
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("[edge %s] http serve error: %v", e.cfg.ID, err)
+			}
+		}()
+	}
+
+	if e.cfg.EnableHTTP3 && h3BaseTLS != nil {
+		qAddr := e.cfg.QUICAddr
+		if qAddr == "" {
+			qAddr = e.httpAddr
+		}
+		if qAddr != "" {
+			udpConn, err := net.ListenPacket("udp", qAddr)
+			if err != nil {
+				_ = e.Shutdown(context.Background())
+				return err
+			}
+			e.udpConn = udpConn
+			e.quicAddr = udpConn.LocalAddr().String()
+			if _, port, err := net.SplitHostPort(e.quicAddr); err == nil {
+				e.quicPort = port
+			}
+			h3TLS := http3.ConfigureTLSConfig(h3BaseTLS)
+			e.h3Srv = &http3.Server{
+				TLSConfig: h3TLS,
+				Handler:   e,
+			}
+			go func() {
+				if err := e.h3Srv.Serve(udpConn); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
+					log.Printf("[edge %s] http3 serve error: %v", e.cfg.ID, err)
+				}
+			}()
+		}
+	}
+
+	if e.cfg.ACME != nil && e.cfg.ACMEHTTPAddr != "" {
+		ln, err := net.Listen("tcp", e.cfg.ACMEHTTPAddr)
+		if err != nil {
+			_ = e.Shutdown(context.Background())
+			return err
+		}
+		e.acmeLn = ln
+		e.acmeSrv = &http.Server{
+			Handler:           e.cfg.ACME.HTTPHandler(nil),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			if err := e.acmeSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("[edge %s] acme http-01 serve error: %v", e.cfg.ID, err)
+			}
+		}()
+	}
+
+	if e.cfg.P2PAddr != "" && e.cfg.P2PServerTLS != nil {
+		ln, err := net.Listen("tcp", e.cfg.P2PAddr)
+		if err != nil {
+			_ = e.Shutdown(context.Background())
+			return err
+		}
+		e.p2pLn = ln
+		e.p2pAddr = ln.Addr().String()
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /_lambda/peer", e.handlePeerFetch)
+		e.p2pSrv = &http.Server{
+			Handler:           mux,
+			TLSConfig:         e.cfg.P2PServerTLS,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		go func() {
+			if err := e.p2pSrv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("[edge %s] p2p serve error: %v", e.cfg.ID, err)
+			}
+		}()
+	}
+	return nil
+}
+
+func (e *EdgeServer) Shutdown(ctx context.Context) error {
+	e.bgCancel()
+	var firstErr error
+	if e.httpSrv != nil {
+		if err := e.httpSrv.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if e.acmeSrv != nil {
+		if err := e.acmeSrv.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if e.h3Srv != nil {
+		if err := e.h3Srv.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if e.udpConn != nil {
+		_ = e.udpConn.Close()
+	}
+	if e.p2pSrv != nil {
+		if err := e.p2pSrv.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if e.cache != nil {
+		if err := e.cache.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (e *EdgeServer) HTTPAddr() string {
+	if e.cfg.AdvertiseHTTPAddr != "" {
+		return e.cfg.AdvertiseHTTPAddr
+	}
+	return e.httpAddr
+}
+func (e *EdgeServer) QUICAddr() string {
+	if e.cfg.AdvertiseQUICAddr != "" {
+		return e.cfg.AdvertiseQUICAddr
+	}
+	return e.quicAddr
+}
+func (e *EdgeServer) P2PAddr() string {
+	if e.cfg.AdvertiseP2PAddr != "" {
+		return e.cfg.AdvertiseP2PAddr
+	}
+	return e.p2pAddr
+}
+
+func (e *EdgeServer) HasOriginHost(host string) bool {
+	_, ok := e.lookupOrigin(host)
+	return ok
+}
+
+func (e *EdgeServer) UpdateOrigins(rules []protocol.OriginRule) {
+	next := make(map[string]protocol.OriginRule, len(rules))
+	for _, r := range rules {
+		host := normalizeHost(r.Host)
+		if host != "" {
+			r.Host = host
+			next[host] = r
+		}
+	}
+	e.originMu.Lock()
+	e.origins = next
+	e.originMu.Unlock()
+}
+
+func (e *EdgeServer) UpdateSecurityBans(payload protocol.SecuritySyncPayload) {
+	e.guard.SetClusterBlockedIPs(payload.BlockedIPs)
+}
+
+func (e *EdgeServer) HandlePurge(req protocol.PurgeRequest) int {
+	host := normalizeHost(req.Host)
+	switch strings.ToLower(req.Mode) {
+	case "prefix":
+		return e.cache.PurgePrefix(host, req.Path)
+	default:
+		return e.cache.PurgeExact(host, req.Path)
+	}
+}
+
+func (e *EdgeServer) Telemetry() protocol.EdgeTelemetry {
+	st := e.cache.Stats()
+	return protocol.EdgeTelemetry{
+		Region:       e.cfg.Region,
+		HTTPAddr:     e.HTTPAddr(),
+		QUICAddr:     e.QUICAddr(),
+		P2PAddr:      e.P2PAddr(),
+		CacheHits:    e.cacheHits.Load(),
+		CacheMisses:  e.cacheMisses.Load(),
+		PeerHits:     e.peerHits.Load(),
+		RateLimited:  e.rateLimited.Load(),
+		WAFBlocked:   e.wafBlocked.Load(),
+		BytesServed:  e.bytesServed.Load(),
+		OriginBytes:  e.originBytes.Load(),
+		ActiveConns:  e.activeConns.Load(),
+		CacheObjects: int64(st.MemoryObjects + st.DiskObjects),
+		CacheBytes:   st.MemoryBytes + st.DiskBytes,
+	}
+}
+
+func (e *EdgeServer) lookupOrigin(host string) (protocol.OriginRule, bool) {
+	host = normalizeHost(host)
+	e.originMu.RLock()
+	defer e.originMu.RUnlock()
+
+	if r, ok := e.origins[host]; ok {
+		return r, true
+	}
+	if idx := strings.IndexByte(host, '.'); idx > 0 {
+		if r, ok := e.origins["*"+host[idx:]]; ok {
+			return r, true
+		}
+	}
+	if r, ok := e.origins["*"]; ok {
+		return r, true
+	}
+	return protocol.OriginRule{}, false
+}
+
+func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/_lambda/health" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+	}
+
+	e.activeConns.Add(1)
+	defer e.activeConns.Add(-1)
+
+	cw := &countingResponseWriter{ResponseWriter: w}
+	defer func() {
+		e.bytesServed.Add(cw.bytes)
+	}()
+
+	cw.Header().Set("X-Edge-ID", e.cfg.ID)
+	if e.cfg.Region != "" {
+		cw.Header().Set("X-Edge-Region", e.cfg.Region)
+	}
+	if e.quicPort != "" && r.ProtoMajor < 3 {
+		cw.Header().Set("Alt-Svc", `h3=":`+e.quicPort+`"; ma=86400`)
+	}
+
+	host := normalizeHost(r.Host)
+	rule, ok := e.lookupOrigin(host)
+	var rulePtr *protocol.OriginRule
+	if ok {
+		rulePtr = &rule
+	}
+
+	secRes := e.guard.InspectWithRule(r, rulePtr)
+	if !secRes.Allowed {
+		if secRes.StatusCode == http.StatusTooManyRequests {
+			e.rateLimited.Add(1)
+			cw.Header().Set("Retry-After", "1")
+			cw.Header().Set("X-Lambda-RateLimit", "exceeded")
+			http.Error(cw, "rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
+		e.wafBlocked.Add(1)
+		cw.Header().Set("X-Lambda-WAF", "blocked")
+		cw.Header().Set("X-Lambda-WAF-Rule", secRes.RuleID)
+		http.Error(cw, "blocked by edge WAF ("+secRes.RuleID+")", secRes.StatusCode)
+		return
+	}
+	if secRes.DetectOnly {
+		cw.Header().Set("X-Lambda-WAF", "detect")
+		cw.Header().Set("X-Lambda-WAF-Rule", secRes.RuleID)
+	}
+
+	if !ok {
+		http.Error(cw, "origin not configured for host", http.StatusBadGateway)
+		return
+	}
+
+	if reason, bypass := cache.ShouldBypassRequest(r, rule); bypass {
+		e.forwardBypass(cw, r, rule, reason)
+		return
+	}
+
+	enc := NegotiateEncoding(r)
+	normPath := cache.NormalizePathAndQuery(r.URL.RequestURI(), rule.IgnoreQueryParams)
+	varySig := cache.BuildVarySignature(r.Header, rule.VaryHeaders...)
+	cacheKey := cache.BuildKeyWithVary(r.Method, host, normPath, enc, varySig)
+
+	if res, _, hit := e.lookupCache(r.Method, host, normPath, enc, varySig); hit && !res.Expired {
+		e.cacheHits.Add(1)
+		status := "HIT"
+		if res.Stale {
+			status = "STALE"
+			go e.revalidateAsync(rule, r.Method, host, normPath, enc, varySig, res.Entry.Key, res.Entry.ETag, r.Header.Clone())
+		}
+		e.serveLookupResult(cw, r, res, status, "")
+		return
+	}
+
+	var streamTee http.ResponseWriter = cw
+	if r.Header.Get("Range") != "" || r.Method == http.MethodHead {
+		streamTee = nil
+	}
+
+	type fillResult struct {
+		entry         cache.Entry
+		open          func() (io.ReadSeekCloser, error)
+		cacheStatus   string
+		peerID        string
+		tier          string
+		alreadyServed bool
+	}
+
+	v, err, shared := e.cache.Do(cacheKey, func() (any, error) {
+		if res, _, hit := e.lookupCache(r.Method, host, normPath, enc, varySig); hit && !res.Expired {
+			return fillResult{
+				entry:       res.Entry,
+				open:        res.OpenReader,
+				cacheStatus: "HIT",
+				tier:        res.Tier,
+			}, nil
+		}
+
+		// Conditional revalidation if expired entry with ETag exists.
+		if res, effectiveKey, hit := e.lookupCache(r.Method, host, normPath, enc, varySig); hit && res.Expired && res.Entry.ETag != "" {
+			fetched, err := e.fetchFromOrigin(r.Context(), rule, r.Method, host, normPath, enc, varySig, res.Entry.ETag, r.Header, streamTee, nil)
+			if err == nil && fetched.notModified {
+				now := time.Now()
+				var staleUntil time.Time
+				if fetched.swr > 0 {
+					staleUntil = now.Add(fetched.ttl + fetched.swr)
+				}
+				e.cache.RefreshTTL(effectiveKey, now.Add(fetched.ttl), staleUntil, fetched.headers)
+				if refreshed, ok := e.cache.Get(effectiveKey); ok {
+					e.cacheHits.Add(1)
+					return fillResult{
+						entry:       refreshed.Entry,
+						open:        refreshed.OpenReader,
+						cacheStatus: "REVALIDATED",
+						tier:        refreshed.Tier,
+					}, nil
+				}
+			} else if err == nil {
+				e.cacheMisses.Add(1)
+				if fetched.alreadyServed {
+					return fillResult{
+						entry:         fetched.entry,
+						open:          fetched.open,
+						cacheStatus:   "MISS",
+						tier:          "disk-stream",
+						alreadyServed: true,
+					}, nil
+				}
+				status := "BYPASS"
+				if fetched.cacheable {
+					_ = e.cache.Put(fetched.entry, fetched.body)
+					status = "MISS"
+				}
+				return fillResult{
+					entry:       fetched.entry,
+					open:        func() (io.ReadSeekCloser, error) { return nopReadSeekCloser{bytes.NewReader(fetched.body)}, nil },
+					cacheStatus: status,
+				}, nil
+			}
+		}
+
+		// Cooperative HashRing P2P fetch / Origin Shield.
+		if peer, ok := e.selectOwnerPeer(cacheKey); ok {
+			if fetched, peerStatus, err := e.fetchFromPeer(r.Context(), peer, r.Method, host, normPath, enc, varySig, cacheKey); err == nil {
+				openFn := fetched.open
+				tier := ""
+				if !fetched.streamedDisk {
+					_ = e.cache.Put(fetched.entry, fetched.body)
+					bodyCopy := fetched.body
+					openFn = func() (io.ReadSeekCloser, error) { return nopReadSeekCloser{bytes.NewReader(bodyCopy)}, nil }
+				} else {
+					tier = "disk"
+				}
+				cacheStatus := "MISS"
+				if peerStatus == "HIT" {
+					e.peerHits.Add(1)
+					cacheStatus = "PEER-HIT"
+				} else {
+					e.cacheMisses.Add(1)
+				}
+				return fillResult{
+					entry:       fetched.entry,
+					open:        openFn,
+					cacheStatus: cacheStatus,
+					peerID:      peer.SlaveID,
+					tier:        tier,
+				}, nil
+			}
+		}
+
+		// Direct Origin fetch (streams directly to cw + disk when > MemoryObjectMaxBytes).
+		fetched, err := e.fetchFromOrigin(r.Context(), rule, r.Method, host, normPath, enc, varySig, "", r.Header, streamTee, nil)
+		if err != nil {
+			return nil, err
+		}
+		e.cacheMisses.Add(1)
+		if fetched.alreadyServed {
+			status := "BYPASS"
+			if fetched.cacheable {
+				status = "MISS"
+			}
+			return fillResult{
+				entry:         fetched.entry,
+				open:          fetched.open,
+				cacheStatus:   status,
+				tier:          "disk-stream",
+				alreadyServed: true,
+			}, nil
+		}
+		status := "BYPASS"
+		openFn := fetched.open
+		tier := ""
+		if fetched.streamedDisk {
+			tier = "disk"
+		} else {
+			if fetched.cacheable {
+				_ = e.cache.Put(fetched.entry, fetched.body)
+				status = "MISS"
+			}
+			bodyCopy := fetched.body
+			openFn = func() (io.ReadSeekCloser, error) { return nopReadSeekCloser{bytes.NewReader(bodyCopy)}, nil }
+		}
+		return fillResult{
+			entry:       fetched.entry,
+			open:        openFn,
+			cacheStatus: status,
+			tier:        tier,
+		}, nil
+	})
+	if err != nil {
+		http.Error(cw, "upstream error: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	fr := v.(fillResult)
+	if fr.alreadyServed && !shared {
+		return
+	}
+	if fr.open == nil && shared {
+		// Uncacheable streamed response shared on singleflight: fall back directly.
+		e.forwardBypass(cw, r, rule, "stream-bypass")
+		return
+	}
+	cacheStatus := fr.cacheStatus
+	if shared {
+		e.cacheHits.Add(1)
+		cacheStatus = "HIT"
+	}
+	e.serveEntry(cw, r, fr.entry, fr.open, cacheStatus, fr.tier, fr.peerID)
+}
+
+func (e *EdgeServer) revalidateAsync(rule protocol.OriginRule, method, host, pathAndQuery, enc, varySig, cacheKey, etag string, reqHeaders http.Header) {
+	_, _, _ = e.cache.Do("swr:"+cacheKey, func() (any, error) {
+		ctx, cancel := context.WithTimeout(e.bgCtx, e.cfg.OriginTimeout)
+		defer cancel()
+		fetched, err := e.fetchFromOrigin(ctx, rule, method, host, pathAndQuery, enc, varySig, etag, reqHeaders, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if fetched.notModified {
+			now := time.Now()
+			var staleUntil time.Time
+			if fetched.swr > 0 {
+				staleUntil = now.Add(fetched.ttl + fetched.swr)
+			}
+			e.cache.RefreshTTL(cacheKey, now.Add(fetched.ttl), staleUntil, fetched.headers)
+			return nil, nil
+		}
+		if fetched.cacheable && !fetched.streamedDisk {
+			_ = e.cache.Put(fetched.entry, fetched.body)
+		}
+		return nil, nil
+	})
+}
+
+func (e *EdgeServer) lookupCache(method, host, normPath, enc, varySig string) (cache.LookupResult, string, bool) {
+	primaryKey := cache.BuildKeyWithVary(method, host, normPath, enc, varySig)
+	if res, ok := e.cache.Get(primaryKey); ok {
+		return res, primaryKey, true
+	}
+	if enc != "identity" {
+		idKey := cache.BuildKeyWithVary(method, host, normPath, "identity", varySig)
+		if res, ok := e.cache.Get(idKey); ok {
+			ct := res.Entry.Headers.Get("Content-Type")
+			if !isCompressibleContentType(ct) || res.Entry.Size < minCompressBytes || res.Entry.Size > maxCompressBytes || res.Entry.Size > e.cache.MaxMemoryObjectBytes() {
+				return res, idKey, true
+			}
+		}
+	}
+	return cache.LookupResult{}, primaryKey, false
+}
+
+func (e *EdgeServer) serveLookupResult(w http.ResponseWriter, r *http.Request, res cache.LookupResult, status, peerID string) {
+	e.serveEntry(w, r, res.Entry, res.OpenReader, status, res.Tier, peerID)
+}
+
+func (e *EdgeServer) serveEntry(
+	w http.ResponseWriter,
+	r *http.Request,
+	entry cache.Entry,
+	open func() (io.ReadSeekCloser, error),
+	cacheStatus, tier, peerID string,
+) {
+	dst := w.Header()
+	for k, vals := range entry.Headers {
+		dst[k] = append([]string(nil), vals...)
+	}
+	dst.Set("X-Cache", cacheStatus)
+	if tier != "" {
+		dst.Set("X-Cache-Tier", tier)
+	}
+	if peerID != "" {
+		dst.Set("X-Cache-Peer", peerID)
+	}
+
+	if inm := r.Header.Get("If-None-Match"); inm != "" && entry.ETag != "" && etagMatches(inm, entry.ETag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	rc, err := open()
+	if err != nil {
+		http.Error(w, "cache read error", http.StatusInternalServerError)
+		return
+	}
+	defer rc.Close()
+
+	if entry.StatusCode == http.StatusOK && r.Header.Get("Range") != "" {
+		dst.Set("Accept-Ranges", "bytes")
+		http.ServeContent(w, r, entry.Path, entry.CreatedAt, rc)
+		return
+	}
+
+	dst.Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+	w.WriteHeader(entry.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, rc)
+}
+
+func etagMatches(headerVal, etag string) bool {
+	if strings.TrimSpace(headerVal) == "*" {
+		return true
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		if strings.TrimSpace(part) == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
+}
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	bytes uint64
+}
+
+func (w *countingResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += uint64(n)
+	return n, err
+}
+
+func (w *countingResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
