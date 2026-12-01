@@ -718,9 +718,21 @@ func TestEdgeMetricsServerExposition(t *testing.T) {
 		`lambda_edge_cache_hits_total{edge="edge-metrics",region="tr"}`,
 		`lambda_edge_request_duration_seconds_bucket{edge="edge-metrics",region="tr",le="+Inf"}`,
 		`lambda_edge_cache_objects{edge="edge-metrics",region="tr",tier="memory"}`,
+		`lambda_edge_draining{edge="edge-metrics",region="tr"} 0`,
 	} {
 		if !strings.Contains(string(body), want) {
 			t.Fatalf("missing metric %q in:\n%s", want, string(body))
 		}
+	}
+
+	// Draining flips /_lambda/health to 503 and exposes draining=1 telemetry/metric.
+	edge.SetDraining(true)
+	if !edge.IsDraining() || !edge.Telemetry().Draining {
+		t.Fatal("expected edge draining state true")
+	}
+	hRec := httptest.NewRecorder()
+	edge.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/_lambda/health", nil))
+	if hRec.Code != http.StatusServiceUnavailable || !strings.Contains(hRec.Body.String(), `"draining"`) {
+		t.Fatalf("expected 503 draining health response, got %d %s", hRec.Code, hRec.Body.String())
 	}
 }

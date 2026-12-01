@@ -99,6 +99,7 @@ type EdgeServer struct {
 	bytesServed atomic.Uint64
 	originBytes atomic.Uint64
 	activeConns atomic.Int64
+	draining    atomic.Bool
 
 	// Request duration histogram buckets (<=5ms, <=10ms, <=50ms, <=100ms, <=500ms, <=1s, +Inf)
 	latBuckets [7]atomic.Uint64
@@ -392,6 +393,21 @@ func (e *EdgeServer) HandlePurge(req protocol.PurgeRequest) int {
 	}
 }
 
+// ID returns the Edge node identifier.
+func (e *EdgeServer) ID() string {
+	return e.cfg.ID
+}
+
+// SetDraining places the Edge in or out of graceful drain mode.
+func (e *EdgeServer) SetDraining(draining bool) {
+	e.draining.Store(draining)
+}
+
+// IsDraining reports whether the Edge is currently draining.
+func (e *EdgeServer) IsDraining() bool {
+	return e.draining.Load()
+}
+
 func (e *EdgeServer) Telemetry() protocol.EdgeTelemetry {
 	st := e.cache.Stats()
 	return protocol.EdgeTelemetry{
@@ -409,6 +425,7 @@ func (e *EdgeServer) Telemetry() protocol.EdgeTelemetry {
 		ActiveConns:  e.activeConns.Load(),
 		CacheObjects: int64(st.MemoryObjects + st.DiskObjects),
 		CacheBytes:   st.MemoryBytes + st.DiskBytes,
+		Draining:     e.draining.Load(),
 	}
 }
 
@@ -437,7 +454,12 @@ func (e *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		originCount := len(e.origins)
 		e.originMu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","edge_id":"` + strings.ReplaceAll(e.cfg.ID, `"`, ``) + `","region":"` + strings.ReplaceAll(e.cfg.Region, `"`, ``) + `","origins":` + strconv.Itoa(originCount) + `}`))
+		status := "ok"
+		if e.draining.Load() {
+			status = "draining"
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_, _ = w.Write([]byte(`{"status":"` + status + `","edge_id":"` + strings.ReplaceAll(e.cfg.ID, `"`, ``) + `","region":"` + strings.ReplaceAll(e.cfg.Region, `"`, ``) + `","origins":` + strconv.Itoa(originCount) + `}`))
 		return
 	}
 
@@ -878,6 +900,11 @@ func (e *EdgeServer) handleEdgeMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# TYPE lambda_edge_cache_bytes gauge\nlambda_edge_cache_bytes{%s,tier=\"memory\"} %d\nlambda_edge_cache_bytes{%s,tier=\"disk\"} %d\n", lbl, st.MemoryBytes, lbl, st.DiskBytes)
 	fmt.Fprintf(w, "# TYPE lambda_edge_origin_circuit_open gauge\nlambda_edge_origin_circuit_open{%s} %d\n", lbl, e.breakers.OpenOriginsCount())
 	fmt.Fprintf(w, "# TYPE lambda_edge_origin_circuit_trips_total counter\nlambda_edge_origin_circuit_trips_total{%s} %d\n", lbl, e.breakers.Trips())
+	drainingVal := 0
+	if e.draining.Load() {
+		drainingVal = 1
+	}
+	fmt.Fprintf(w, "# TYPE lambda_edge_draining gauge\nlambda_edge_draining{%s} %d\n", lbl, drainingVal)
 	fmt.Fprintln(w, "# TYPE lambda_edge_request_duration_seconds histogram")
 	bounds := []string{"0.005", "0.01", "0.05", "0.1", "0.5", "1", "+Inf"}
 	for i, le := range bounds {

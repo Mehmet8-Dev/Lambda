@@ -492,6 +492,19 @@ func HandleAction(action string, payload []byte, edgeSrv *proxy.EdgeServer) []by
 			}
 		}
 		return []byte(`{"config_synced":false}`)
+	case protocol.ActionDrainEdge:
+		if edgeSrv != nil && len(payload) > 0 {
+			var dp protocol.EdgeDrainPayload
+			if err := json.Unmarshal(payload, &dp); err == nil {
+				if dp.SlaveID == "" || dp.SlaveID == edgeSrv.ID() {
+					edgeSrv.SetDraining(dp.Draining)
+					b, _ := json.Marshal(map[string]any{"draining": dp.Draining})
+					return b
+				}
+				return []byte(`{"ignored":true}`)
+			}
+		}
+		return []byte(`{"draining":false}`)
 	case "ping":
 		return []byte("pong")
 	case "health_check":
