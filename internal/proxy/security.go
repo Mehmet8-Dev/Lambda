@@ -1,0 +1,367 @@
+package proxy
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
+	"golang.org/x/time/rate"
+)
+
+const maxInspectBodyBytes = 64 << 10
+
+// SecurityConfig tunes per-IP rate limiting, cluster IP blocklists, and Edge WAF rules.
+type SecurityConfig struct {
+	RateLimitRPS      float64
+	RateLimitBurst    int
+	BlockedIPs        []string
+	BlockedUserAgents []string
+	TrustProxyHeaders bool
+	EnableWAF         bool
+	MaxURILength      int
+}
+
+type ipLimiterEntry struct {
+	limiter  *rate.Limiter
+	rps      float64
+	burst    int
+	lastSeen time.Time
+}
+
+// InspectionResult describes the outcome of SecurityGuard evaluation.
+type InspectionResult struct {
+	Allowed    bool
+	DetectOnly bool
+	RuleID     string
+	StatusCode int
+}
+
+// SecurityGuard enforces cluster-scaled rate limiting, IP/CIDR blocklists, and
+// per-origin configurable WAF inspection (URL, query, headers, and request body).
+type SecurityGuard struct {
+	cfg          SecurityConfig
+	blockedNets  []*net.IPNet
+	blockedExact []net.IP
+
+	dynMu           sync.RWMutex
+	dynBlockedNets  []*net.IPNet
+	dynBlockedExact []net.IP
+
+	activeEdges atomic.Int64
+
+	mu        sync.Mutex
+	limiters  map[string]*ipLimiterEntry
+	lastSweep time.Time
+}
+
+func NewSecurityGuard(cfg SecurityConfig) *SecurityGuard {
+	if cfg.MaxURILength <= 0 {
+		cfg.MaxURILength = 8192
+	}
+	if cfg.RateLimitRPS > 0 && cfg.RateLimitBurst <= 0 {
+		cfg.RateLimitBurst = int(cfg.RateLimitRPS) * 2
+		if cfg.RateLimitBurst < 1 {
+			cfg.RateLimitBurst = 1
+		}
+	}
+	g := &SecurityGuard{
+		cfg:       cfg,
+		limiters:  make(map[string]*ipLimiterEntry),
+		lastSweep: time.Now(),
+	}
+	g.activeEdges.Store(1)
+	g.blockedExact, g.blockedNets = parseBlockedIPs(cfg.BlockedIPs)
+	return g
+}
+
+// SetClusterBlockedIPs updates dynamically synced IP/CIDR bans from Control Plane.
+func (g *SecurityGuard) SetClusterBlockedIPs(ips []string) {
+	if g == nil {
+		return
+	}
+	exact, nets := parseBlockedIPs(ips)
+	g.dynMu.Lock()
+	g.dynBlockedExact = exact
+	g.dynBlockedNets = nets
+	g.dynMu.Unlock()
+}
+
+// SetActiveEdges informs cluster-rate-limit calculations of active edge count.
+func (g *SecurityGuard) SetActiveEdges(n int) {
+	if g == nil {
+		return
+	}
+	if n < 1 {
+		n = 1
+	}
+	g.activeEdges.Store(int64(n))
+}
+
+// Inspect evaluates global Edge security rules (without an OriginRule override).
+func (g *SecurityGuard) Inspect(r *http.Request) (string, int, bool) {
+	res := g.InspectWithRule(r, nil)
+	return res.RuleID, res.StatusCode, res.Allowed
+}
+
+// InspectWithRule evaluates IP blocklists, per-origin WAF overrides, request body
+// inspection, and cluster-scaled rate limiting.
+func (g *SecurityGuard) InspectWithRule(r *http.Request, rule *protocol.OriginRule) InspectionResult {
+	if g == nil {
+		return InspectionResult{Allowed: true}
+	}
+	clientIPStr := extractClientIP(r, g.cfg.TrustProxyHeaders)
+	if ip := net.ParseIP(clientIPStr); ip != nil && g.isBlockedIP(ip) {
+		return InspectionResult{Allowed: false, RuleID: "ip-blocklist", StatusCode: http.StatusForbidden}
+	}
+
+	wafEnabled := g.cfg.EnableWAF
+	detectOnly := false
+	inspectBody := false
+	var disabled map[string]struct{}
+	if rule != nil {
+		switch strings.ToLower(strings.TrimSpace(rule.WAFMode)) {
+		case "off":
+			wafEnabled = false
+		case "on":
+			wafEnabled = true
+		case "detect":
+			wafEnabled = true
+			detectOnly = true
+		}
+		inspectBody = rule.WAFInspectBody
+		if len(rule.DisabledWAFRules) > 0 {
+			disabled = make(map[string]struct{}, len(rule.DisabledWAFRules))
+			for _, id := range rule.DisabledWAFRules {
+				disabled[strings.ToLower(strings.TrimSpace(id))] = struct{}{}
+			}
+		}
+	}
+
+	var detectedRule string
+	if wafEnabled {
+		if ruleID, code, ok := g.inspectWAF(r, inspectBody, disabled); !ok {
+			if !detectOnly {
+				return InspectionResult{Allowed: false, RuleID: ruleID, StatusCode: code}
+			}
+			detectedRule = ruleID
+		}
+	}
+
+	rps, burst, bucketScope := g.effectiveRateLimit(rule)
+	if rps > 0 && clientIPStr != "" {
+		limiterKey := bucketScope + "|" + clientIPStr
+		if !g.allowIP(limiterKey, rps, burst) {
+			return InspectionResult{Allowed: false, RuleID: "rate-limit", StatusCode: http.StatusTooManyRequests}
+		}
+	}
+	return InspectionResult{
+		Allowed:    true,
+		DetectOnly: detectedRule != "",
+		RuleID:     detectedRule,
+	}
+}
+
+func (g *SecurityGuard) effectiveRateLimit(rule *protocol.OriginRule) (rps float64, burst int, scope string) {
+	if rule != nil && rule.ClusterRateLimitRPS > 0 {
+		edges := float64(g.activeEdges.Load())
+		if edges < 1 {
+			edges = 1
+		}
+		rps = rule.ClusterRateLimitRPS / edges
+		burst = rule.RateLimitBurst
+		if burst <= 0 {
+			burst = int(rps) * 2
+			if burst < 1 {
+				burst = 1
+			}
+		}
+		return rps, burst, "host:" + rule.Host
+	}
+	return g.cfg.RateLimitRPS, g.cfg.RateLimitBurst, "global"
+}
+
+func (g *SecurityGuard) isBlockedIP(ip net.IP) bool {
+	for _, b := range g.blockedExact {
+		if b.Equal(ip) {
+			return true
+		}
+	}
+	for _, n := range g.blockedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	g.dynMu.RLock()
+	defer g.dynMu.RUnlock()
+	for _, b := range g.dynBlockedExact {
+		if b.Equal(ip) {
+			return true
+		}
+	}
+	for _, n := range g.dynBlockedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *SecurityGuard) allowIP(key string, rps float64, burst int) bool {
+	now := time.Now()
+	g.mu.Lock()
+	if now.Sub(g.lastSweep) > 2*time.Minute && len(g.limiters) > 0 {
+		for k, v := range g.limiters {
+			if now.Sub(v.lastSeen) > 5*time.Minute {
+				delete(g.limiters, k)
+			}
+		}
+		g.lastSweep = now
+	}
+	entry, ok := g.limiters[key]
+	if !ok || entry.rps != rps || entry.burst != burst {
+		entry = &ipLimiterEntry{
+			limiter: rate.NewLimiter(rate.Limit(rps), burst),
+			rps:     rps,
+			burst:   burst,
+		}
+		g.limiters[key] = entry
+	}
+	entry.lastSeen = now
+	g.mu.Unlock()
+	return entry.limiter.Allow()
+}
+
+func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled map[string]struct{}) (string, int, bool) {
+	isDisabled := func(ruleID string) bool {
+		if len(disabled) == 0 {
+			return false
+		}
+		_, ok := disabled[ruleID]
+		return ok
+	}
+
+	rawURI := r.RequestURI
+	if rawURI == "" && r.URL != nil {
+		rawURI = r.URL.RequestURI()
+	}
+	if !isDisabled("waf-uri-too-long") && len(rawURI) > g.cfg.MaxURILength {
+		return "waf-uri-too-long", http.StatusRequestURITooLong, false
+	}
+
+	if !isDisabled("waf-blocked-ua") {
+		ua := strings.ToLower(r.UserAgent())
+		for _, blockedUA := range g.cfg.BlockedUserAgents {
+			b := strings.ToLower(strings.TrimSpace(blockedUA))
+			if b != "" && strings.Contains(ua, b) {
+				return "waf-blocked-ua", http.StatusForbidden, false
+			}
+		}
+	}
+
+	rawLower := strings.ToLower(rawURI)
+	decoded := rawLower
+	if u, err := url.PathUnescape(rawLower); err == nil {
+		decoded = u
+	}
+	if q, err := url.QueryUnescape(decoded); err == nil {
+		decoded = q
+	}
+
+	if ruleID, ok := matchPayloadPatterns([]string{rawLower, decoded}, isDisabled); !ok {
+		return ruleID, http.StatusForbidden, false
+	}
+
+	if inspectBody && r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
+		origBody := r.Body
+		peek, err := io.ReadAll(io.LimitReader(origBody, maxInspectBodyBytes))
+		if err == nil && len(peek) > 0 {
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(peek), origBody),
+				Closer: origBody,
+			}
+			bodyLower := strings.ToLower(string(peek))
+			bodyDecoded := bodyLower
+			if q, err := url.QueryUnescape(bodyLower); err == nil {
+				bodyDecoded = q
+			}
+			if ruleID, ok := matchPayloadPatterns([]string{bodyLower, bodyDecoded}, isDisabled); !ok {
+				return ruleID, http.StatusForbidden, false
+			}
+		}
+	}
+	return "", 0, true
+}
+
+func matchPayloadPatterns(samples []string, isDisabled func(string) bool) (string, bool) {
+	for _, s := range samples {
+		if !isDisabled("waf-null-byte") && (strings.Contains(s, "\x00") || strings.Contains(s, "%00")) {
+			return "waf-null-byte", false
+		}
+		if !isDisabled("waf-path-traversal") && (strings.Contains(s, "../") || strings.Contains(s, `..\`) ||
+			strings.Contains(s, "%2e%2e/") || strings.Contains(s, "%2e%2e%2f") || strings.Contains(s, "%2e%2e%5c")) {
+			return "waf-path-traversal", false
+		}
+		if !isDisabled("waf-sensitive-path") && (strings.Contains(s, "/etc/passwd") || strings.Contains(s, "/.git/config") ||
+			strings.HasSuffix(s, "/.env") || strings.Contains(s, "/.env?")) {
+			return "waf-sensitive-path", false
+		}
+		if !isDisabled("waf-xss") && (strings.Contains(s, "<script") || strings.Contains(s, "javascript:") ||
+			strings.Contains(s, "onerror=") || strings.Contains(s, "onload=")) {
+			return "waf-xss", false
+		}
+		if !isDisabled("waf-sqli") && (strings.Contains(s, "union select") || strings.Contains(s, "union all select") ||
+			strings.Contains(s, "' or '1'='1") || strings.Contains(s, "' or 1=1") ||
+			strings.Contains(s, "benchmark(") || strings.Contains(s, "sleep(")) {
+			return "waf-sqli", false
+		}
+	}
+	return "", true
+}
+
+func parseBlockedIPs(ips []string) ([]net.IP, []*net.IPNet) {
+	var exact []net.IP
+	var nets []*net.IPNet
+	for _, entry := range ips {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+			nets = append(nets, ipNet)
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			exact = append(exact, ip)
+		}
+	}
+	return exact, nets
+}
+
+func extractClientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			if ip := strings.TrimSpace(first); ip != "" {
+				return ip
+			}
+		}
+		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+			return xrip
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}

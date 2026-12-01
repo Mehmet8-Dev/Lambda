@@ -1,0 +1,137 @@
+package proxy
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
+)
+
+func TestSecurityGuardWAFBlocklistAndRateLimit(t *testing.T) {
+	guard := NewSecurityGuard(SecurityConfig{
+		RateLimitRPS:      2,
+		RateLimitBurst:    2,
+		BlockedIPs:        []string{"203.0.113.0/24", "198.51.100.5"},
+		BlockedUserAgents: []string{"badbot"},
+		TrustProxyHeaders: false,
+		EnableWAF:         true,
+	})
+
+	// Clean static request allowed
+	okReq := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/static/app.js?v=1", nil)
+	okReq.RemoteAddr = "192.0.2.10:12345"
+	if rule, code, ok := guard.Inspect(okReq); !ok {
+		t.Fatalf("expected clean request allowed, got rule=%s code=%d", rule, code)
+	}
+
+	// Second request within burst allowed; third exceeds burst -> 429
+	if _, _, ok := guard.Inspect(okReq); !ok {
+		t.Fatal("expected second burst request allowed")
+	}
+	if rule, code, ok := guard.Inspect(okReq); ok || code != http.StatusTooManyRequests || rule != "rate-limit" {
+		t.Fatalf("expected 429 rate-limit, got ok=%v code=%d rule=%s", ok, code, rule)
+	}
+
+	// Blocked IP via RemoteAddr
+	blockedReq := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/ok", nil)
+	blockedReq.RemoteAddr = "203.0.113.42:9999"
+	if rule, code, ok := guard.Inspect(blockedReq); ok || code != http.StatusForbidden || rule != "ip-blocklist" {
+		t.Fatalf("expected ip-blocklist 403, got ok=%v code=%d rule=%s", ok, code, rule)
+	}
+
+	// WAF blocks SQLi, XSS, path traversal, sensitive paths, blocked UA
+	attacks := []struct {
+		target string
+		ua     string
+		want   string
+	}{
+		{"/files/%2e%2e%2fetc/passwd", "", "waf-path-traversal"},
+		{"/search?q='%20OR%201=1--", "", "waf-sqli"},
+		{"/search?q=%3Cscript%3Ealert(1)%3C/script%3E", "", "waf-xss"},
+		{"/.env", "", "waf-sensitive-path"},
+		{"/index.html", "Evil-BadBot/1.0", "waf-blocked-ua"},
+	}
+	for _, tc := range attacks {
+		req := httptest.NewRequest(http.MethodGet, "https://cdn.example.local"+tc.target, nil)
+		req.RemoteAddr = "192.0.2.99:5555"
+		if tc.ua != "" {
+			req.Header.Set("User-Agent", tc.ua)
+		}
+		rule, code, ok := guard.Inspect(req)
+		if ok || code != http.StatusForbidden || rule != tc.want {
+			t.Fatalf("attack %q: expected rule=%s 403, got ok=%v code=%d rule=%s", tc.target, tc.want, ok, code, rule)
+		}
+	}
+}
+
+func TestSecurityGuardOverridesBodyInspectionAndClusterBans(t *testing.T) {
+	guard := NewSecurityGuard(SecurityConfig{
+		EnableWAF: true,
+	})
+
+	// 1. Dynamic cluster IP ban blocks client immediately
+	guard.SetClusterBlockedIPs([]string{"198.51.100.77"})
+	banReq := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/ok", nil)
+	banReq.RemoteAddr = "198.51.100.77:4444"
+	if res := guard.InspectWithRule(banReq, nil); res.Allowed || res.RuleID != "ip-blocklist" {
+		t.Fatalf("expected dynamic IP ban block, got %+v", res)
+	}
+
+	// 2. Per-origin DisabledWAFRules + Detect mode + Body inspection + Body restoration
+	rule := &protocol.OriginRule{
+		Host:             "app.example.local",
+		DisabledWAFRules: []string{"waf-sqli"},
+		WAFInspectBody:   true,
+	}
+	// Disabled SQLi rule passes in query
+	sqliReq := httptest.NewRequest(http.MethodGet, "https://app.example.local/search?q='%20OR%201=1--", nil)
+	sqliReq.RemoteAddr = "192.0.2.15:1111"
+	if res := guard.InspectWithRule(sqliReq, rule); !res.Allowed {
+		t.Fatalf("expected disabled waf-sqli rule to pass, got %+v", res)
+	}
+
+	// XSS in POST body gets blocked when WAFInspectBody=true
+	xssBodyReq := httptest.NewRequest(http.MethodPost, "https://app.example.local/comment", strings.NewReader("text=<script>alert(1)</script>"))
+	xssBodyReq.RemoteAddr = "192.0.2.15:1112"
+	if res := guard.InspectWithRule(xssBodyReq, rule); res.Allowed || res.RuleID != "waf-xss" {
+		t.Fatalf("expected POST body XSS blocked, got %+v", res)
+	}
+
+	// Clean POST body is restored intact for upstream proxy
+	cleanBodyReq := httptest.NewRequest(http.MethodPost, "https://app.example.local/comment", strings.NewReader("text=hello-world"))
+	cleanBodyReq.RemoteAddr = "192.0.2.15:1113"
+	if res := guard.InspectWithRule(cleanBodyReq, rule); !res.Allowed {
+		t.Fatalf("expected clean POST allowed, got %+v", res)
+	}
+	restored, _ := io.ReadAll(cleanBodyReq.Body)
+	if string(restored) != "text=hello-world" {
+		t.Fatalf("expected intact body after WAF inspection, got %q", string(restored))
+	}
+
+	// Detect-only mode allows request but marks DetectOnly=true
+	detectRule := &protocol.OriginRule{Host: "app.example.local", WAFMode: "detect"}
+	detectReq := httptest.NewRequest(http.MethodGet, "https://app.example.local/?q=union%20select%201", nil)
+	detectReq.RemoteAddr = "192.0.2.16:2222"
+	if res := guard.InspectWithRule(detectReq, detectRule); !res.Allowed || !res.DetectOnly || res.RuleID != "waf-sqli" {
+		t.Fatalf("expected detect-only allow with waf-sqli tag, got %+v", res)
+	}
+
+	// 3. ClusterRateLimitRPS divides across active edges (4 RPS across 2 edges = 2 RPS local)
+	guard.SetActiveEdges(2)
+	rlRule := &protocol.OriginRule{Host: "rl.example.local", ClusterRateLimitRPS: 4, RateLimitBurst: 2}
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "https://rl.example.local/api", nil)
+		req.RemoteAddr = "192.0.2.20:3333"
+		if res := guard.InspectWithRule(req, rlRule); !res.Allowed {
+			t.Fatalf("expected burst %d allowed, got %+v", i, res)
+		}
+	}
+	req3 := httptest.NewRequest(http.MethodGet, "https://rl.example.local/api", nil)
+	req3.RemoteAddr = "192.0.2.20:3333"
+	if res := guard.InspectWithRule(req3, rlRule); res.Allowed || res.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 3rd cluster-scaled request, got %+v", res)
+	}
+}
