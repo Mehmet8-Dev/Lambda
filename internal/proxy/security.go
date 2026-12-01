@@ -1,9 +1,7 @@
 package proxy
 
 import (
-	"bytes"
 	"container/list"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -216,7 +214,7 @@ func (g *SecurityGuard) InspectWithRule(r *http.Request, rule *protocol.OriginRu
 
 	var detectedRule string
 	if wafEnabled {
-		if ruleID, code, ok := g.inspectWAF(r, inspectBody, disabled, maxURILen, blockedUAs); !ok {
+		if ruleID, code, ok := g.inspectWAF(r, rule, inspectBody, disabled, maxURILen, blockedUAs); !ok {
 			if !detectOnly {
 				return InspectionResult{Allowed: false, RuleID: ruleID, StatusCode: code}
 			}
@@ -342,62 +340,6 @@ func (g *SecurityGuard) limiterCount() int {
 	return total
 }
 
-func (g *SecurityGuard) inspectWAF(r *http.Request, inspectBody bool, disabled map[string]struct{}, maxURILen int, blockedUAs []string) (string, int, bool) {
-	isDisabled := func(ruleID string) bool {
-		if len(disabled) == 0 {
-			return false
-		}
-		_, ok := disabled[ruleID]
-		return ok
-	}
-
-	rawURI := r.RequestURI
-	if rawURI == "" && r.URL != nil {
-		rawURI = r.URL.RequestURI()
-	}
-	if !isDisabled("waf-uri-too-long") && len(rawURI) > maxURILen {
-		return "waf-uri-too-long", http.StatusRequestURITooLong, false
-	}
-
-	if !isDisabled("waf-blocked-ua") {
-		ua := strings.ToLower(r.UserAgent())
-		for _, blockedUA := range blockedUAs {
-			b := strings.ToLower(strings.TrimSpace(blockedUA))
-			if b != "" && strings.Contains(ua, b) {
-				return "waf-blocked-ua", http.StatusForbidden, false
-			}
-		}
-	}
-
-	uriSamples := buildWAFSamples(rawURI)
-	for _, s := range uriSamples {
-		if !isDisabled("waf-crlf") && (strings.ContainsRune(s, '\r') || strings.ContainsRune(s, '\n')) {
-			return "waf-crlf", http.StatusForbidden, false
-		}
-	}
-	if ruleID, ok := matchPayloadPatterns(uriSamples, isDisabled); !ok {
-		return ruleID, http.StatusForbidden, false
-	}
-
-	if inspectBody && r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
-		origBody := r.Body
-		peek, err := io.ReadAll(io.LimitReader(origBody, maxInspectBodyBytes))
-		if err == nil && len(peek) > 0 {
-			r.Body = struct {
-				io.Reader
-				io.Closer
-			}{
-				Reader: io.MultiReader(bytes.NewReader(peek), origBody),
-				Closer: origBody,
-			}
-			if ruleID, ok := matchPayloadPatterns(buildWAFSamples(string(peek)), isDisabled); !ok {
-				return ruleID, http.StatusForbidden, false
-			}
-		}
-	}
-	return "", 0, true
-}
-
 var wafEscapeReplacer = strings.NewReplacer(
 	`\u003c`, "<",
 	`\u003e`, ">",
@@ -464,39 +406,6 @@ func normalizeWAFText(s string) string {
 		}
 	}
 	return b.String()
-}
-
-func matchPayloadPatterns(samples []string, isDisabled func(string) bool) (string, bool) {
-	for _, s := range samples {
-		if !isDisabled("waf-null-byte") && (strings.Contains(s, "\x00") || strings.Contains(s, "%00")) {
-			return "waf-null-byte", false
-		}
-		if !isDisabled("waf-path-traversal") && (strings.Contains(s, "../") || strings.Contains(s, `..\`) ||
-			strings.HasSuffix(s, "/..") || strings.Contains(s, "%2e%2e/") ||
-			strings.Contains(s, "%2e%2e%2f") || strings.Contains(s, "%2e%2e%5c")) {
-			return "waf-path-traversal", false
-		}
-		if !isDisabled("waf-sensitive-path") && (strings.Contains(s, "/etc/passwd") || strings.Contains(s, "/etc/shadow") ||
-			strings.Contains(s, "/.git/config") || strings.Contains(s, "/.git/head") ||
-			strings.Contains(s, "/.aws/credentials") ||
-			strings.HasSuffix(s, "/.env") || strings.Contains(s, "/.env?")) {
-			return "waf-sensitive-path", false
-		}
-		if !isDisabled("waf-xss") && (strings.Contains(s, "<script") || strings.Contains(s, "javascript:") ||
-			strings.Contains(s, "onerror=") || strings.Contains(s, "onload=") ||
-			strings.Contains(s, "onmouseover=") || strings.Contains(s, "<iframe") ||
-			strings.Contains(s, "<svg/onload")) {
-			return "waf-xss", false
-		}
-		if !isDisabled("waf-sqli") && (strings.Contains(s, "union select") || strings.Contains(s, "union all select") ||
-			strings.Contains(s, "' or '1'='1") || strings.Contains(s, "' or 1=1") ||
-			strings.Contains(s, `" or "1"="1`) || strings.Contains(s, `" or 1=1`) ||
-			strings.Contains(s, "benchmark(") || strings.Contains(s, "sleep(") ||
-			strings.Contains(s, "pg_sleep(") || strings.Contains(s, "waitfor delay")) {
-			return "waf-sqli", false
-		}
-	}
-	return "", true
 }
 
 func parseIPList(ips []string) ([]net.IP, []*net.IPNet) {
