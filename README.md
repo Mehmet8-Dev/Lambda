@@ -77,8 +77,9 @@ curl -H "Authorization: Bearer <token>" http://127.0.0.1:9090/api/v1/edges
 
 Lambda cleanly separates orchestration, edge delivery, routing, and benchmarking into focused Go binaries:
 
-- **Control Plane (`bin/master`):** Owns PostgreSQL schema migrations (`001`–`009`), gRPC mTLS Edge registration, task scheduling, advisory-lock leader election, `LISTEN/NOTIFY` cluster fanout, Prometheus Control metrics, and the Bearer/mTLS REST API.
-- **Edge Data Plane (`bin/slave`):** Terminates client HTTP/1.1, HTTP/2, HTTP/3 (QUIC), and optional RFC 8555 ACME TLS; executes Edge WAF + sharded rate limiting, RAM/Pebble caching, mTLS P2P Origin Shielding, origin circuit breaking, and Prometheus Edge `/metrics`.
+- **Control Plane (`bin/master`):** Owns PostgreSQL schema migrations (`001`–`010`), gRPC mTLS Edge registration, zero-touch CSR enrollment (`/api/v1/enroll`), task scheduling, advisory-lock leader election, `LISTEN/NOTIFY` cluster fanout, UDP LAN beacon (`-lan-discover`), Prometheus Control metrics, and the Bearer/mTLS REST API.
+- **Edge Data Plane (`bin/slave`):** Terminates client HTTP/1.1, HTTP/2, HTTP/3 (QUIC), and optional RFC 8555 ACME TLS; supports zero-touch `-join` enrollment, multi-master failover (`-masters`, `-discovery-srv`, `-lan-discover`), zero-downtime draining, Edge WAF + sharded rate limiting, RAM/Pebble caching, mTLS P2P Origin Shielding (`-region-aware-p2p`), origin circuit breaking, and Prometheus Edge `/metrics`.
+- **Native MCP Server (`bin/lambda-mcp`):** Pure-Go `stdio` JSON-RPC 2.0 MCP server (`2024-11-05`) exposing 12 operational tools (`lambda_cluster_status`, `lambda_create_join_token`, `lambda_drain_edge`, `lambda_upsert_origin`, `lambda_purge_cache`, `lambda_ban_ip`, `lambda_verify_flow`, etc.) for AI coding agents and CLI automation.
 - **GeoDNS & L7 Router (`bin/router`):** Synchronizes live Edge state from `/api/v1/edges`, continuously probes `/_lambda/health` RTT, and directs client traffic using EDNS0 Client Subnet / Geo / Load scoring (`miekg/dns` + HTTP `redirect`/`proxy`).
 - **CDN Load & Origin Tool (`bin/cdnbench`):** Serves a built-in multi-asset mock Origin (`-serve-origin`) and executes HTTP/1.1, HTTP/2, and HTTP/3 (`quic-go`) benchmarks measuring throughput, P50/P95/P99 latency, and Origin offload ratios.
 
@@ -255,7 +256,17 @@ Run on each PoP / Edge machine:
   -log-format json
 ```
 
-### 4) Production Docker Compose, Systemd & Kernel Tuning
+### 4) Native MCP Server (`lambda-mcp`)
+
+```bash
+# Print ready-to-paste client configuration (claude_code, cursor, antigravity, codex)
+./bin/lambda-mcp -print-client-config antigravity -control http://127.0.0.1:9090 -control-token-file /etc/lambda/control-token
+
+# Run stdio JSON-RPC 2.0 MCP server directly
+./bin/lambda-mcp -control https://127.0.0.1:9090 -ca certs/ca.crt -control-token-file /etc/lambda/control-token
+```
+
+### 5) Production Docker Compose, Systemd & Kernel Tuning
 
 Ready-to-run production manifests live under [deploy/](deploy/):
 - [deploy/docker-compose.prod.yml](deploy/docker-compose.prod.yml) — Launches PostgreSQL (`:5099`), `master`, `edge`, and `router` with read-only secret mounts and health checks.
@@ -271,8 +282,10 @@ Ready-to-run production manifests live under [deploy/](deploy/):
 | :--- | :--- | :--- |
 | **Control Master** | [`cmd/master`](cmd/master/main.go) | gRPC mTLS stream server, HA leader loop, REST + Prometheus endpoints (HTTP/HTTPS/mTLS) |
 | **Control REST API** | [`internal/controlhttp`](internal/controlhttp/server.go) | Bearer auth, `/api/v1/origins`, `/purge`, `/edges`, `/security/bans`, `/config`, SSRF gate |
-| **Storage & Bus** | [`internal/storage`](internal/storage/postgres.go) | Embedded migrations `001`–`009`, primary/replica PG, advisory locks, `LISTEN/NOTIFY` ClusterBus |
-| **Edge Runtime** | [`cmd/slave`](cmd/slave/main.go) · [`internal/edge`](internal/edge/runtime.go) | Control reconnect backoff, ACME bootstrap, dynamic `origin_sync`/`purge_cache`/`security_sync`/`config_sync` |
+| **Storage & Bus** | [`internal/storage`](internal/storage/postgres.go) | Embedded migrations `001`–`010`, primary/replica PG, advisory locks, enrollment tokens, `LISTEN/NOTIFY` ClusterBus |
+| **Discovery & Join** | [`internal/discovery`](internal/discovery/discovery.go) | Zero-touch CSR enrollment (`-join`), DNS SRV (`-discovery-srv`), UDP LAN/multicast discovery (`-lan-discover`) |
+| **MCP Server** | [`cmd/lambda-mcp`](cmd/lambda-mcp/main.go) · [`internal/mcp`](internal/mcp/server.go) | Pure-Go `stdio` JSON-RPC 2.0 MCP server (12 tools for cluster orchestration, join tokens, drain, WAF, purge) |
+| **Edge Runtime** | [`cmd/slave`](cmd/slave/main.go) · [`internal/edge`](internal/edge/runtime.go) | Multi-master failover rotation, ACME bootstrap, dynamic `origin_sync`/`purge_cache`/`master_sync`/`drain_edge` |
 | **Edge Proxy & Shield** | [`internal/proxy`](internal/proxy/edge.go) | HTTP/1.1 + H2 + H3 QUIC serving, Brotli/Gzip, mTLS `/_lambda/peer`, RE2 WAF, Circuit Breaker, Metrics |
 | **Two-Tier Cache** | [`internal/cache`](internal/cache/store.go) | 64-shard RAM LRU, Pebble metadata index, streaming disk blobs, HTTP `Vary`/SWR/cookie safety |
 | **SSRF Guard** | [`internal/netguard`](internal/netguard/ssrf.go) | Private/loopback/metadata IP validation + `net.Dialer.Control` DNS-rebinding protection |
