@@ -96,6 +96,13 @@ func TestRouterSelectionProbeAndL7Routing(t *testing.T) {
 	if redirResp.StatusCode != http.StatusTemporaryRedirect || redirResp.Header.Get("X-Routed-Edge") != "edge-de" {
 		t.Fatalf("expected 307 to edge-de, got %d edge=%s", redirResp.StatusCode, redirResp.Header.Get("X-Routed-Edge"))
 	}
+
+	// Router /_lambda/health reports ok with healthy_edges
+	hResp, err := http.Get(l7Redir.URL + "/_lambda/health")
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on router health, got %v err=%v", hResp, err)
+	}
+	hResp.Body.Close()
 }
 
 func TestDNSGeoAndHealthFailover(t *testing.T) {
