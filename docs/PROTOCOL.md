@@ -1,20 +1,51 @@
-# Lambda — İletişim Protokolü Tasarımı
+# Lambda — Control Plane & Edge Mesh Protocol Specification
 
-Bu doküman, Master ve Slave düğümleri arasındaki mesajlaşma protokolünün teknik spesifikasyonunu içerir.
+This document specifies the wire contracts, authentication rules, encryption scheme, and message lifecycles between Control Plane Masters, Edge/Slave nodes, and Peer Edges.
 
-## Mesaj tipleri
+---
 
-gRPC stream içindeki `Envelope`, `REGISTER`, `HEARTBEAT`, `PUBLISH`, `TASK`, `RESULT`, `ACK`, `ERROR`, `SUBSCRIBE` ve `UNSUBSCRIBE` tiplerini taşır. Her slave, kendi `slave.<id>` ve `all` konularına otomatik abonedir; ek konular için `SUBSCRIBE` kullanır. Bu iki zorunlu konudan çıkış kabul edilmez.
+## 1. Control Plane Transport (`ControlService.Stream`)
 
-Stream açılırken sertifika CN'i ile `REGISTER.SenderID` eşleşmelidir; sonraki her iletide de `SenderID` aynı oturum kimliği olmak zorundadır. Slave'ler yalnızca `user.` ön ekli uygulama topic’lerine publish/subscribe olabilir; `slave.*`, `all` ve diğer sistem topic’leri master denetimindedir. İleti zaman damgaları beş dakikalık saat sapması dışında kabul edilmez.
+Defined in [api/control/v1/control.proto](file:///home/mehmet/Lambda/api/control/v1/control.proto), Masters and Slaves/Edges communicate over a persistent bidirectional gRPC stream wrapped in TLS 1.3 mTLS:
 
-Payload anahtarı etkin olduğunda `REGISTER` dışında payload taşıyan iletiler ChaCha20-Poly1305 ile şifrelenir. AAD değeri `SenderID:Type` olduğundan, içerik farklı gönderici veya ileti türü altında doğrulanamaz.
+* **mTLS Identity Binding:** On stream initiation, the first `Envelope` MUST have `type = REGISTER` and a non-empty `sender_id` matching the peer certificate's `CommonName` (or first DNS SAN). Every subsequent message must carry the exact same `sender_id`.
+* **Clock Skew Guard:** Messages with `timestamp == 0` or `|now - timestamp| > 5m` are rejected.
+* **Topic Access Control:**
+  * Every authenticated session is automatically subscribed to `slave.<id>` and `all`. Unsubscribing from these built-in topics is forbidden.
+  * Client-initiated `PUBLISH` and `SUBSCRIBE` are restricted to application topics prefixed with `user.`. System topics (`all`, `slave.*`) are Master-controlled.
+* **Optional E2E Payload Encryption:** When `-payload-key-file` / `-payload-key-hex` is configured (32-byte key), all non-`REGISTER` payloads with `len(payload) > 0` are encrypted using **ChaCha20-Poly1305** with a random 12-byte nonce and Additional Authenticated Data (AAD) `SenderID + ":" + Type`.
 
-Task teslimatı lease tabanlıdır: `pending → leased → delivered → completed|failed`. Slave task’ı aldığı anda `ACK(event=task_received)` gönderir. Lease süresi dolarsa task yeniden kuyruklanır; beş başarısız denemeden sonra `dead_letter` durumuna geçer.
+---
 
-## Planlanan Başlıklar
-- Mesaj Başlığı (Header) ve Yük (Payload) Yapısı
-- Çerçeveleme (Length-prefixed framing)
-- Heartbeat ve Keepalive Mekanizması
-- Hata Kodları ve Yeniden Bağlanma (Reconnect / Backoff)
-- Bellek Optimizasyonu (`sync.Pool` ve zero-copy yaklaşımları)
+## 2. Message Types & CDN Control Actions
+
+| `MessageType` | Direction | Semantics |
+| :--- | :--- | :--- |
+| `REGISTER` | Edge -> Master | Registers node identity, capabilities, `region`, `edge_http_addr`, `edge_quic_addr`, `edge_p2p_addr`, and `peer_addr`. Triggers `peer_list` broadcast and initial `origin_sync`. |
+| `HEARTBEAT` | Edge -> Master | Sent every 5s. Rate-limited per node (1 req/s sustained, burst 3). Carries JSON-encoded `EdgeTelemetry` (`cache_hits`, `cache_misses`, `peer_hits`, `rate_limited`, `waf_blocked`, `bytes_served`, `origin_bytes`, `active_conns`, `cache_objects`, `cache_bytes`). |
+| `TASK` | Master -> Edge | Dispatches scheduled jobs or CDN control broadcasts (`origin_sync`, `purge_cache`, `security_sync`). |
+| `ACK` | Bidirectional | Master sends `event=peer_list` (`[]PeerRecord`) and `event=subscribed`; Edge confirms task receipt with `event=task_received`. |
+| `RESULT` / `ERROR` | Edge -> Master | Reports task execution outcome correlated via `correlation_id`. |
+
+### CDN Broadcast Actions (`Type = TASK`, `Topic = all`)
+
+1. **`origin_sync`:** Payload is `[]protocol.OriginRule`. Updates host routing, TTL, query-stripping, `Vary`, cookie safety, rate limits, and WAF overrides in memory on every connected Edge.
+2. **`purge_cache`:** Payload is `protocol.PurgeRequest` (`{"host":"...", "mode":"exact|prefix", "path":"..."}`). Purges matching entries from both the 64-shard RAM LRU and Pebble disk store.
+3. **`security_sync`:** Payload is `protocol.SecuritySyncPayload` (`{"blocked_ips":["..."]}`). Updates the dynamic IP/CIDR blocklist across all Edges immediately.
+
+---
+
+## 3. Multi-Master Cluster Bus
+
+When multiple Master instances share PostgreSQL:
+* Only one Master acquires the PostgreSQL advisory lock (`leaderLockID`) to poll the `tasks` lease table (`pending -> leased -> delivered -> completed|failed`, max 5 attempts before `dead_letter`).
+* Every Master (leader and followers) subscribes to PostgreSQL `LISTEN lambda_control_events` via [cluster_bus.go](file:///home/mehmet/Lambda/internal/storage/cluster_bus.go).
+* Any broadcast (`peer_list`, `origin_sync`, `purge_cache`, `security_sync`) persists an event row in `cluster_events` and emits `NOTIFY`, ensuring follower Masters immediately replay the envelope to Edges attached to them.
+
+---
+
+## 4. Edge-to-Edge P2P Cache Protocol (`/_lambda/peer`)
+
+* **Endpoint:** `GET https://<edge_p2p_addr>/_lambda/peer?key=...&method=...&host=...&path=...&enc=...&vary=...`
+* **Security:** Dedicated TLS 1.3 listener configured with `tls.RequireAndVerifyClientCert` against the cluster CA. Requests without verified peer chains return `401 Unauthorized`.
+* **Consistent-Hash Origin Shielding:** The requesting Edge picks the deterministic shard owner via `HashRing.Get(cacheKey)`. If the owner already holds the object, it responds `200 OK` with `X-Lambda-Peer-Status: HIT` and base64 JSON metadata in `X-Lambda-Cache-Meta`. On a miss at the owner, the owner fetches from Origin under `singleflight`, stores it locally, and returns `X-Lambda-Peer-Status: SHIELD-MISS`.
