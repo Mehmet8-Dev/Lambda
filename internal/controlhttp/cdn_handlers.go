@@ -1,0 +1,225 @@
+package controlhttp
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/Mehmet8-Dev/Lambda/internal/storage"
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
+)
+
+func (s *Server) cdnStore() (storage.CDNStore, bool) {
+	cs, ok := s.store.(storage.CDNStore)
+	return cs, ok
+}
+
+func (s *Server) handleListOrigins(w http.ResponseWriter, r *http.Request) {
+	cs, ok := s.cdnStore()
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "cdn store not supported"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	origins, err := cs.ListOrigins(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"origins": origins})
+}
+
+func (s *Server) handleUpsertOrigin(w http.ResponseWriter, r *http.Request) {
+	cs, ok := s.cdnStore()
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "cdn store not supported"})
+		return
+	}
+	var req protocol.OriginRule
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	req.Host = strings.ToLower(strings.TrimSpace(req.Host))
+	req.OriginURL = strings.TrimSpace(req.OriginURL)
+	if req.Host == "" || req.OriginURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host and origin_url are required"})
+		return
+	}
+	u, err := url.Parse(req.OriginURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "origin_url must be a valid http or https URL"})
+		return
+	}
+	if req.DefaultTTLSeconds <= 0 {
+		req.DefaultTTLSeconds = 60
+	}
+	if req.MaxObjectBytes <= 0 {
+		req.MaxObjectBytes = 64 << 20
+	}
+	if len(req.CacheableMethods) == 0 {
+		req.CacheableMethods = []string{http.MethodGet, http.MethodHead}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := cs.UpsertOrigin(ctx, req); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	delivered := s.broadcastOrigins(ctx, cs)
+	_ = s.store.LogAudit(ctx, "master", "origin_upsert", "ok", req.Host+" -> "+req.OriginURL)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    "synced",
+		"host":      req.Host,
+		"delivered": delivered,
+	})
+}
+
+func (s *Server) handleDeleteOrigin(w http.ResponseWriter, r *http.Request) {
+	cs, ok := s.cdnStore()
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "cdn store not supported"})
+		return
+	}
+	host := strings.ToLower(strings.TrimSpace(r.PathValue("host")))
+	if host == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing host"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	deleted, err := cs.DeleteOrigin(ctx, host)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !deleted {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "origin not found"})
+		return
+	}
+	delivered := s.broadcastOrigins(ctx, cs)
+	_ = s.store.LogAudit(ctx, "master", "origin_delete", "ok", host)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "host": host, "delivered": delivered})
+}
+
+func (s *Server) broadcastAction(ctx context.Context, action string, payload []byte) (int, bool) {
+	if s.broadcaster != nil {
+		env := protocol.NewEnvelope(protocol.TypeTask, "master", "all", payload)
+		env.Headers = map[string]string{"action": action, "mode": "broadcast"}
+		return s.broadcaster.BroadcastEnvelope(ctx, *env), true
+	}
+	if s.scheduler != nil {
+		return s.scheduler.Broadcast(action, payload), true
+	}
+	return 0, false
+}
+
+func (s *Server) broadcastOrigins(ctx context.Context, cs storage.CDNStore) int {
+	origins, err := cs.ListOrigins(ctx)
+	if err != nil {
+		return 0
+	}
+	raw, err := json.Marshal(origins)
+	if err != nil {
+		return 0
+	}
+	n, _ := s.broadcastAction(ctx, protocol.ActionOriginSync, raw)
+	return n
+}
+
+func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
+	if s.broadcaster == nil && s.scheduler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broadcaster unavailable"})
+		return
+	}
+	var req protocol.PurgeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	req.Host = strings.ToLower(strings.TrimSpace(req.Host))
+	req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
+	if req.Mode == "" {
+		req.Mode = "exact"
+	}
+	if req.Mode != "exact" && req.Mode != "prefix" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode must be exact or prefix"})
+		return
+	}
+	if req.Host == "" || req.Path == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host and path are required"})
+		return
+	}
+	if err := s.policy.Authorize("cdn", protocol.ActionPurgeCache); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	delivered, _ := s.broadcastAction(ctx, protocol.ActionPurgeCache, raw)
+	_ = s.store.LogAudit(ctx, "master", protocol.ActionPurgeCache, "ok", req.Host+req.Path+" ("+req.Mode+")")
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":    "dispatched",
+		"host":      req.Host,
+		"mode":      req.Mode,
+		"path":      req.Path,
+		"delivered": delivered,
+	})
+}
+
+func (s *Server) handleSecurityBans(w http.ResponseWriter, r *http.Request) {
+	if s.broadcaster == nil && s.scheduler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broadcaster unavailable"})
+		return
+	}
+	var req protocol.SecuritySyncPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	if err := s.policy.Authorize("cdn", protocol.ActionSecuritySync); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	delivered, _ := s.broadcastAction(ctx, protocol.ActionSecuritySync, raw)
+	_ = s.store.LogAudit(ctx, "master", protocol.ActionSecuritySync, "ok", strings.Join(req.BlockedIPs, ","))
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":      "synced",
+		"blocked_ips": len(req.BlockedIPs),
+		"delivered":   delivered,
+	})
+}
+
+func (s *Server) handleListEdges(w http.ResponseWriter, r *http.Request) {
+	cs, ok := s.cdnStore()
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "cdn store not supported"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	edges, err := cs.ListEdges(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"edges": edges})
+}

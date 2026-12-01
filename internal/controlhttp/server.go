@@ -15,12 +15,19 @@ import (
 	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
 	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
+
+// ClusterBroadcaster delivers control envelopes across all Control Plane instances.
+type ClusterBroadcaster interface {
+	BroadcastEnvelope(ctx context.Context, env protocol.Envelope) int
+}
 
 type Server struct {
 	store       storage.Store
 	policy      *authorization.Policy
 	scheduler   *scheduler.Scheduler
+	broadcaster ClusterBroadcaster
 	bearerToken string
 }
 
@@ -34,6 +41,11 @@ func (s *Server) WithScheduler(scheduler *scheduler.Scheduler) *Server {
 	return s
 }
 
+func (s *Server) WithBroadcaster(b ClusterBroadcaster) *Server {
+	s.broadcaster = b
+	return s
+}
+
 func NewServer(store storage.Store, policy *authorization.Policy) *Server {
 	return &Server{store: store, policy: policy}
 }
@@ -44,6 +56,13 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/tasks", s.requireAuth(http.HandlerFunc(s.handleCreateTask)))
 	mux.Handle("GET /api/v1/tasks/{id}", s.requireAuth(http.HandlerFunc(s.handleGetTask)))
 	mux.Handle("POST /api/v1/shards", s.requireAuth(http.HandlerFunc(s.handleCreateShards)))
+	mux.Handle("GET /api/v1/origins", s.requireAuth(http.HandlerFunc(s.handleListOrigins)))
+	mux.Handle("PUT /api/v1/origins", s.requireAuth(http.HandlerFunc(s.handleUpsertOrigin)))
+	mux.Handle("POST /api/v1/origins", s.requireAuth(http.HandlerFunc(s.handleUpsertOrigin)))
+	mux.Handle("DELETE /api/v1/origins/{host}", s.requireAuth(http.HandlerFunc(s.handleDeleteOrigin)))
+	mux.Handle("POST /api/v1/purge", s.requireAuth(http.HandlerFunc(s.handlePurge)))
+	mux.Handle("POST /api/v1/security/bans", s.requireAuth(http.HandlerFunc(s.handleSecurityBans)))
+	mux.Handle("GET /api/v1/edges", s.requireAuth(http.HandlerFunc(s.handleListEdges)))
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {

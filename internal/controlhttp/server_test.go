@@ -12,13 +12,18 @@ import (
 	"time"
 
 	"github.com/Mehmet8-Dev/Lambda/internal/authorization"
+	"github.com/Mehmet8-Dev/Lambda/internal/connection"
+	"github.com/Mehmet8-Dev/Lambda/internal/scheduler"
 	"github.com/Mehmet8-Dev/Lambda/internal/storage"
+	"github.com/Mehmet8-Dev/Lambda/pkg/protocol"
 )
 
 type mockStore struct {
-	slaves []storage.SlaveRecord
-	tasks  map[string]storage.TaskDetail
-	pgErr  error
+	slaves  []storage.SlaveRecord
+	tasks   map[string]storage.TaskDetail
+	origins map[string]protocol.OriginRule
+	edges   []protocol.EdgeNodeInfo
+	pgErr   error
 }
 
 func (m *mockStore) Migrate(context.Context) error                     { return nil }
@@ -72,9 +77,45 @@ func (m *mockStore) GetTask(_ context.Context, id string) (storage.TaskDetail, e
 }
 func (m *mockStore) Close() error { return nil }
 
+func (m *mockStore) UpsertOrigin(_ context.Context, rule protocol.OriginRule) error {
+	if m.origins == nil {
+		m.origins = make(map[string]protocol.OriginRule)
+	}
+	m.origins[rule.Host] = rule
+	return nil
+}
+
+func (m *mockStore) DeleteOrigin(_ context.Context, host string) (bool, error) {
+	if _, ok := m.origins[host]; !ok {
+		return false, nil
+	}
+	delete(m.origins, host)
+	return true, nil
+}
+
+func (m *mockStore) ListOrigins(_ context.Context) ([]protocol.OriginRule, error) {
+	out := make([]protocol.OriginRule, 0, len(m.origins))
+	for _, r := range m.origins {
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (m *mockStore) UpsertEdgePeer(context.Context, string, string, string, string, string, string, string) error {
+	return nil
+}
+
+func (m *mockStore) UpdateEdgeTelemetry(context.Context, string, protocol.EdgeTelemetry) error {
+	return nil
+}
+
+func (m *mockStore) ListEdges(context.Context) ([]protocol.EdgeNodeInfo, error) {
+	return m.edges, nil
+}
+
 func newTestMux(store storage.Store) *http.ServeMux {
 	mux := http.NewServeMux()
-	policy := authorization.NewPolicy("ping", "health_check", "sys_info")
+	policy := authorization.NewPolicy("ping", "health_check", "sys_info", protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionConfigSync)
 	NewServer(store, policy).WithBearerToken("test-token").RegisterRoutes(mux)
 	return mux
 }
@@ -196,5 +237,108 @@ func TestCreateAndGetTask(t *testing.T) {
 	mux.ServeHTTP(notFoundRec, notFoundReq)
 	if notFoundRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", notFoundRec.Code)
+	}
+}
+
+func TestCDNOriginPurgeAndEdges(t *testing.T) {
+	store := &mockStore{
+		edges: []protocol.EdgeNodeInfo{{
+			ID:     "edge-tr",
+			Status: "online",
+			Telemetry: protocol.EdgeTelemetry{
+				Region:   "tr",
+				HTTPAddr: "127.0.0.1:8081",
+				QUICAddr: "127.0.0.1:8081",
+			},
+		}},
+	}
+	broker := connection.NewBroker()
+	sess := connection.NewSession("edge-tr", 8)
+	broker.Register(sess)
+	defer broker.Unregister(sess)
+
+	policy := authorization.NewPolicy("ping", protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionConfigSync)
+	sched := scheduler.NewScheduler(broker, policy, 16, 1)
+	mux := http.NewServeMux()
+	NewServer(store, policy).WithBearerToken("test-token").WithScheduler(sched).RegisterRoutes(mux)
+
+	// Upsert origin
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/origins", bytes.NewBufferString(`{"host":"cdn.example.local","origin_url":"http://127.0.0.1:9000","default_ttl_seconds":120}`))
+	authorize(req)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on origin upsert, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	env := <-sess.SendCh
+	if env.Headers["action"] != protocol.ActionOriginSync {
+		t.Fatalf("expected origin_sync broadcast, got %+v", env.Headers)
+	}
+
+	// List origins
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/origins", nil)
+	authorize(req)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on list origins, got %d", rec.Code)
+	}
+
+	// Purge
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/purge", bytes.NewBufferString(`{"host":"cdn.example.local","mode":"prefix","path":"/assets/"}`))
+	authorize(req)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on purge, got %d: %s", rec.Code, rec.Body.String())
+	}
+	env = <-sess.SendCh
+	if env.Headers["action"] != protocol.ActionPurgeCache {
+		t.Fatalf("expected purge_cache broadcast, got %+v", env.Headers)
+	}
+
+	// List edges
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/edges", nil)
+	authorize(req)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on list edges, got %d", rec.Code)
+	}
+}
+
+type mockBroadcaster struct {
+	broker *connection.Broker
+}
+
+func (b *mockBroadcaster) BroadcastEnvelope(_ context.Context, env protocol.Envelope) int {
+	return b.broker.Publish(env)
+}
+
+func TestFollowerBroadcasterPurgeAndSecurityBans(t *testing.T) {
+	store := &mockStore{}
+	broker := connection.NewBroker()
+	sess := connection.NewSession("edge-de", 8)
+	broker.Register(sess)
+	defer broker.Unregister(sess)
+
+	policy := authorization.NewPolicy(protocol.ActionOriginSync, protocol.ActionPurgeCache, protocol.ActionSecuritySync)
+	mux := http.NewServeMux()
+	NewServer(store, policy).
+		WithBearerToken("test-token").
+		WithBroadcaster(&mockBroadcaster{broker: broker}).
+		RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/security/bans", bytes.NewBufferString(`{"blocked_ips":["203.0.113.9"]}`))
+	authorize(req)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on security bans, got %d: %s", rec.Code, rec.Body.String())
+	}
+	env := <-sess.SendCh
+	if env.Headers["action"] != protocol.ActionSecuritySync {
+		t.Fatalf("expected security_sync action, got %+v", env.Headers)
 	}
 }
