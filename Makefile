@@ -1,4 +1,4 @@
-.PHONY: test test-db vet vuln proto certs build run-master run-slave bench bench-all cdn-lab
+.PHONY: test test-db vet vuln proto certs build run-master run-slave bench bench-all cdn-lab scale-lab
 
 test:
 	go test -race -count=1 ./...
@@ -44,3 +44,6 @@ bench-all:
 
 cdn-lab:
 	./scripts/run_cdn_lab.sh
+
+scale-lab:
+	./scripts/run_scale_lab.sh
