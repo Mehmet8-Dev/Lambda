@@ -631,6 +631,11 @@ func (e *EdgeServer) lookupCache(method, host, normPath, enc, varySig string) (c
 	if res, ok := e.cache.Get(primaryKey); ok {
 		return res, primaryKey, true
 	}
+	if method == http.MethodHead {
+		if res, getKey, ok := e.lookupCache(http.MethodGet, host, normPath, enc, varySig); ok {
+			return res, getKey, true
+		}
+	}
 	if enc != "identity" {
 		idKey := cache.BuildKeyWithVary(method, host, normPath, "identity", varySig)
 		if res, ok := e.cache.Get(idKey); ok {
@@ -678,17 +683,22 @@ func (e *EdgeServer) serveEntry(
 	}
 	defer rc.Close()
 
-	if entry.StatusCode == http.StatusOK && r.Header.Get("Range") != "" {
+	if entry.StatusCode == http.StatusOK && r.Header.Get("Range") != "" && r.Method != http.MethodHead {
 		dst.Set("Accept-Ranges", "bytes")
 		http.ServeContent(w, r, entry.Path, entry.CreatedAt, rc)
 		return
 	}
 
-	dst.Set("Content-Length", strconv.FormatInt(entry.Size, 10))
-	w.WriteHeader(entry.StatusCode)
 	if r.Method == http.MethodHead {
+		if entry.Size > 0 || dst.Get("Content-Length") == "" {
+			dst.Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+		}
+		w.WriteHeader(entry.StatusCode)
 		return
 	}
+
+	dst.Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+	w.WriteHeader(entry.StatusCode)
 	_, _ = io.Copy(w, rc)
 }
 

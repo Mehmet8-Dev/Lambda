@@ -205,7 +205,9 @@ func (e *EdgeServer) fetchFromOrigin(
 			}
 		}
 		headers := sanitizeHeaders(resp.Header)
-		headers.Del("Content-Length")
+		if method != http.MethodHead {
+			headers.Del("Content-Length")
+		}
 		if cacheable && rule.StripResponseCookies {
 			headers.Del("Set-Cookie")
 		}

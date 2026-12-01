@@ -153,3 +153,53 @@ func TestDecompressLimitAndUnknownEncodingPreserved(t *testing.T) {
 		t.Fatalf("expected unsupported encoding response not cached under gzip/identity, got X-Cache=%q", rec.Header().Get("X-Cache"))
 	}
 }
+
+func TestHeadRequestPreservesContentLengthAndUsesGetCache(t *testing.T) {
+	var originHits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHits.Add(1)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write([]byte("hello-world-body"))
+	}))
+	defer origin.Close()
+
+	cs, err := cache.NewStore(cache.Config{MaxMemoryBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	edge := NewEdgeServer(EdgeConfig{ID: "edge-head"}, cs)
+	edge.UpdateOrigins([]protocol.OriginRule{{Host: "cdn.example.local", OriginURL: origin.URL}})
+
+	// 1. Cold HEAD preserves origin Content-Length instead of returning 0.
+	hReq := httptest.NewRequest(http.MethodHead, "https://cdn.example.local/asset.bin", nil)
+	hReq.Host = "cdn.example.local"
+	hRec := httptest.NewRecorder()
+	edge.ServeHTTP(hRec, hReq)
+	if hRec.Code != http.StatusOK || hRec.Header().Get("Content-Length") != "4096" {
+		t.Fatalf("expected HEAD Content-Length=4096, got code=%d cl=%q", hRec.Code, hRec.Header().Get("Content-Length"))
+	}
+
+	// 2. Warm GET followed by HEAD serves HEAD from GET cache without hitting origin.
+	gReq := httptest.NewRequest(http.MethodGet, "https://cdn.example.local/doc.txt", nil)
+	gReq.Host = "cdn.example.local"
+	gRec := httptest.NewRecorder()
+	edge.ServeHTTP(gRec, gReq)
+	hitsAfterGet := originHits.Load()
+
+	h2Req := httptest.NewRequest(http.MethodHead, "https://cdn.example.local/doc.txt", nil)
+	h2Req.Host = "cdn.example.local"
+	h2Rec := httptest.NewRecorder()
+	edge.ServeHTTP(h2Rec, h2Req)
+	if originHits.Load() != hitsAfterGet || h2Rec.Header().Get("Content-Length") != "16" || h2Rec.Body.Len() != 0 {
+		t.Fatalf("expected HEAD hit from GET cache with cl=16 and empty body, got hits=%d cl=%q body=%d",
+			originHits.Load()-hitsAfterGet, h2Rec.Header().Get("Content-Length"), h2Rec.Body.Len())
+	}
+}
