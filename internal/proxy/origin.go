@@ -54,6 +54,52 @@ func (cr *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func resolveOriginTarget(originURL, pathAndQuery string) (*url.URL, error) {
+	base, err := url.Parse(strings.TrimSpace(originURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid origin url %q: %w", originURL, err)
+	}
+	if (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+		return nil, fmt.Errorf("invalid origin url %q: scheme and host required", originURL)
+	}
+	rel, err := url.ParseRequestURI(pathAndQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid request uri %q: %w", pathAndQuery, err)
+	}
+	return joinOriginURL(base, rel), nil
+}
+
+func joinOriginURL(base, rel *url.URL) *url.URL {
+	if rel == nil {
+		rel = &url.URL{Path: "/"}
+	}
+	out := &url.URL{
+		Scheme:   base.Scheme,
+		Host:     base.Host,
+		RawQuery: rel.RawQuery,
+	}
+	basePath := strings.TrimRight(base.EscapedPath(), "/")
+	relPath := rel.EscapedPath()
+	if relPath == "" {
+		relPath = "/"
+	} else if !strings.HasPrefix(relPath, "/") {
+		relPath = "/" + relPath
+	}
+	joined := basePath + relPath
+	if joined == "" {
+		joined = "/"
+	}
+	if decoded, err := url.PathUnescape(joined); err == nil {
+		out.Path = decoded
+		if out.EscapedPath() != joined {
+			out.RawPath = joined
+		}
+	} else {
+		out.Path = joined
+	}
+	return out
+}
+
 func (e *EdgeServer) fetchFromOrigin(
 	ctx context.Context,
 	rule protocol.OriginRule,
@@ -62,15 +108,10 @@ func (e *EdgeServer) fetchFromOrigin(
 	teeWriter http.ResponseWriter,
 	edgeHeaders http.Header,
 ) (fetchedObject, error) {
-	base, err := url.Parse(rule.OriginURL)
+	targetURL, err := resolveOriginTarget(rule.OriginURL, pathAndQuery)
 	if err != nil {
-		return fetchedObject{}, fmt.Errorf("invalid origin url %q: %w", rule.OriginURL, err)
+		return fetchedObject{}, err
 	}
-	rel, err := url.ParseRequestURI(pathAndQuery)
-	if err != nil {
-		return fetchedObject{}, fmt.Errorf("invalid request uri %q: %w", pathAndQuery, err)
-	}
-	targetURL := base.ResolveReference(rel)
 
 	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), nil)
 	if err != nil {
@@ -279,16 +320,19 @@ func (e *EdgeServer) fetchFromOrigin(
 }
 
 func (e *EdgeServer) forwardBypass(w http.ResponseWriter, r *http.Request, rule protocol.OriginRule, reason string) {
-	base, err := url.Parse(rule.OriginURL)
-	if err != nil {
+	base, err := url.Parse(strings.TrimSpace(rule.OriginURL))
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
 		http.Error(w, "invalid origin url", http.StatusBadGateway)
 		return
 	}
-	targetURL := base.ResolveReference(r.URL)
+	targetURL := joinOriginURL(base, r.URL)
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), r.Body)
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
+	}
+	if host := normalizeHost(r.Host); host != "" {
+		outReq.Host = host
 	}
 	for k, vals := range r.Header {
 		if _, hop := hopByHopHeaders[http.CanonicalHeaderKey(k)]; hop {
