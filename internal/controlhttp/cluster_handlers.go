@@ -2,9 +2,11 @@ package controlhttp
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -96,7 +98,7 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = s.store.LogAudit(ctx, "master", "enrollment_token_create", "ok", req.Region)
+	_ = s.store.LogAudit(ctx, auditActor(r), "enrollment_token_create", "ok", req.Region)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":        plainToken,
 		"edge_id_hint": req.EdgeIDHint,
@@ -178,39 +180,11 @@ func (s *Server) handleEnrollEdge(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "serial generation failed"})
 		return
 	}
-	dnsNames := []string{edgeID, "localhost", "*.lambda.local"}
-	seenDNS := map[string]struct{}{edgeID: {}, "localhost": {}, "*.lambda.local": {}}
-	for _, d := range csr.DNSNames {
-		if _, exists := seenDNS[d]; !exists && d != "" {
-			seenDNS[d] = struct{}{}
-			dnsNames = append(dnsNames, d)
-		}
-	}
-	ips := []net.IP{net.ParseIP("127.0.0.1")}
-	for _, ip := range csr.IPAddresses {
-		if !ip.Equal(net.ParseIP("127.0.0.1")) {
-			ips = append(ips, ip)
-		}
-	}
-
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      csr.Subject,
-		NotBefore:    time.Now().Add(-5 * time.Minute),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		DNSNames:     dnsNames,
-		IPAddresses:  ips,
-	}
-	tmpl.Subject.CommonName = edgeID
-
-	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, s.caCert, csr.PublicKey, s.caKey)
+	certPEM, _, err := s.signEdgeCertificate(csr, edgeID, serial)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "sign cert: " + err.Error()})
 		return
 	}
-	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes}))
 
 	masters, err := cs.ListMasters(ctx)
 	if err != nil {
@@ -275,4 +249,137 @@ func (s *Server) handleDrainEdge(draining bool) http.HandlerFunc {
 			"delivered": delivered,
 		})
 	}
+}
+
+func (s *Server) signEdgeCertificate(csr *x509.CertificateRequest, edgeID string, serial *big.Int) (string, time.Time, error) {
+	dnsNames := []string{edgeID, "localhost", "*.lambda.local"}
+	seenDNS := map[string]struct{}{edgeID: {}, "localhost": {}, "*.lambda.local": {}}
+	for _, d := range csr.DNSNames {
+		if _, exists := seenDNS[d]; !exists && d != "" {
+			seenDNS[d] = struct{}{}
+			dnsNames = append(dnsNames, d)
+		}
+	}
+	ips := []net.IP{net.ParseIP("127.0.0.1")}
+	for _, ip := range csr.IPAddresses {
+		if !ip.Equal(net.ParseIP("127.0.0.1")) {
+			ips = append(ips, ip)
+		}
+	}
+	notAfter := time.Now().Add(365 * 24 * time.Hour)
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      csr.Subject,
+		NotBefore:    time.Now().Add(-5 * time.Minute),
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:     dnsNames,
+		IPAddresses:  ips,
+	}
+	tmpl.Subject.CommonName = edgeID
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, s.caCert, csr.PublicKey, s.caKey)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})), notAfter, nil
+}
+
+type renewCertReq struct {
+	EdgeID         string `json:"edge_id"`
+	CurrentCertPEM string `json:"current_cert_pem"`
+	CSRPEM         string `json:"csr_pem"`
+	Timestamp      int64  `json:"timestamp"`
+	SignatureB64   string `json:"signature"`
+}
+
+func (s *Server) handleRenewCert(w http.ResponseWriter, r *http.Request) {
+	if s.caCert == nil || s.caKey == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "enrollment CA not configured on this master"})
+		return
+	}
+	var req renewCertReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	req.EdgeID = strings.TrimSpace(req.EdgeID)
+	if req.EdgeID == "" || req.CurrentCertPEM == "" || req.CSRPEM == "" || req.SignatureB64 == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "edge_id, current_cert_pem, csr_pem, and signature are required"})
+		return
+	}
+	nowUnix := time.Now().Unix()
+	if req.Timestamp == 0 || nowUnix-req.Timestamp > 300 || req.Timestamp-nowUnix > 300 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "renew timestamp outside 5m window"})
+		return
+	}
+
+	certBlock, _ := pem.Decode([]byte(req.CurrentCertPEM))
+	if certBlock == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid current_cert_pem"})
+		return
+	}
+	curCert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "parse current_cert: " + err.Error()})
+		return
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(s.caCert)
+	if _, err := curCert.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current certificate not trusted by cluster CA"})
+		return
+	}
+	if curCert.Subject.CommonName != req.EdgeID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "certificate CN does not match edge_id"})
+		return
+	}
+
+	csrBlock, _ := pem.Decode([]byte(req.CSRPEM))
+	if csrBlock == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid csr_pem"})
+		return
+	}
+	csr, err := x509.ParseCertificateRequest(csrBlock.Bytes)
+	if err != nil || csr.CheckSignature() != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid csr signature"})
+		return
+	}
+
+	sigBytes, err := base64.StdEncoding.DecodeString(req.SignatureB64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid signature base64"})
+		return
+	}
+	csrHash := sha256.Sum256([]byte(req.CSRPEM))
+	msg := fmt.Sprintf("lambda-renew:%s:%d:%s", req.EdgeID, req.Timestamp, hex.EncodeToString(csrHash[:]))
+	digest := sha256.Sum256([]byte(msg))
+
+	ecPub, ok := curCert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !ecdsa.VerifyASN1(ecPub, digest[:], sigBytes) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid proof-of-possession signature"})
+		return
+	}
+
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "serial generation failed"})
+		return
+	}
+	certPEM, notAfter, err := s.signEdgeCertificate(csr, req.EdgeID, serial)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "sign cert: " + err.Error()})
+		return
+	}
+	_ = s.store.LogAudit(r.Context(), req.EdgeID, "edge_cert_renew", "ok", notAfter.UTC().Format(time.RFC3339))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"edge_id":    req.EdgeID,
+		"cert_pem":   certPEM,
+		"ca_pem":     s.caPEM,
+		"expires_at": notAfter.UTC().Format(time.RFC3339),
+	})
 }

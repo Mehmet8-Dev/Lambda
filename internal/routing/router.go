@@ -46,6 +46,7 @@ type Router struct {
 	edgeTLS    bool
 	edgeClient *http.Client
 	ctrlClient *http.Client
+	geoip      *GeoIPResolver
 	proxiesMu  sync.Mutex
 	proxies    map[string]*httputil.ReverseProxy
 }
@@ -61,6 +62,7 @@ type Config struct {
 	EdgeClientTLS    *tls.Config
 	ControlClientTLS *tls.Config
 	SubnetRegions    map[string]string
+	GeoIP            *GeoIPResolver
 }
 
 func NewRouter(cfg Config) *Router {
@@ -101,6 +103,7 @@ func NewRouter(cfg Config) *Router {
 			Transport: edgeTransport,
 		},
 		ctrlClient: ctrlClient,
+		geoip:      cfg.GeoIP,
 		proxies:    make(map[string]*httputil.ReverseProxy),
 	}
 }
@@ -277,6 +280,9 @@ func (r *Router) RegionForIP(ipStr string) string {
 		if rule.ip != nil && rule.ip.Equal(ip) {
 			return rule.region
 		}
+	}
+	if r.geoip != nil {
+		return r.geoip.LookupRegion(ip)
 	}
 	return ""
 }

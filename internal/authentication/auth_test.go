@@ -240,3 +240,38 @@ func TestExtractSlaveIDBranches(t *testing.T) {
 		t.Fatalf("expected ErrMissingSlaveID, got %v", err)
 	}
 }
+
+func TestReloadableCertAndNeedsRenewal(t *testing.T) {
+	dir := t.TempDir()
+	caPath, certPath, keyPath := writeTestCertFiles(t, dir)
+
+	rc, err := NewReloadableCert(certPath, keyPath)
+	if err != nil || rc.Leaf() == nil || rc.Leaf().Subject.CommonName != "slave-01" {
+		t.Fatalf("NewReloadableCert failed: err=%v leaf=%+v", err, rc.Leaf())
+	}
+	if c, err := rc.GetCertificate(nil); err != nil || c == nil {
+		t.Fatalf("GetCertificate failed: %v", err)
+	}
+	if c, err := rc.GetClientCertificate(nil); err != nil || c == nil {
+		t.Fatalf("GetClientCertificate failed: %v", err)
+	}
+	if _, err := LoadReloadableSlaveTLSConfig(rc, caPath, "lambda-master"); err != nil {
+		t.Fatalf("LoadReloadableSlaveTLSConfig failed: %v", err)
+	}
+	if _, err := LoadReloadableEdgeServerTLSConfig(rc, caPath, true); err != nil {
+		t.Fatalf("LoadReloadableEdgeServerTLSConfig failed: %v", err)
+	}
+	if _, err := LoadReloadableEdgePeerClientTLSConfig(rc, caPath); err != nil {
+		t.Fatalf("LoadReloadableEdgePeerClientTLSConfig failed: %v", err)
+	}
+
+	// writeTestCertFiles creates a 1-hour cert -> NeedsRenewal(2h) is true, NeedsRenewal(5m) is false.
+	need2h, _, err := NeedsRenewal(certPath, 2*time.Hour)
+	if err != nil || !need2h {
+		t.Fatalf("expected NeedsRenewal(2h)=true, got %v err=%v", need2h, err)
+	}
+	need5m, _, err := NeedsRenewal(certPath, 5*time.Minute)
+	if err != nil || need5m {
+		t.Fatalf("expected NeedsRenewal(5m)=false, got %v err=%v", need5m, err)
+	}
+}

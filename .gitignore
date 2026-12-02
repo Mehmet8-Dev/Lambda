@@ -1,0 +1,6 @@
+bin/
+certs/
+deploy/lab-secrets/
+*.pem
+*.key
+*.crt

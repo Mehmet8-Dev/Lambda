@@ -6,12 +6,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +43,8 @@ type mockStore struct {
 	edges     []protocol.EdgeNodeInfo
 	masters   []storage.MasterRecord
 	tokens    map[string]*mockToken
+	apiTokens map[string]*storage.APITokenRecord
+	audits    []string
 	bannedIPs []string
 	configs   map[string]string
 	pgErr     error
@@ -64,7 +70,8 @@ func (m *mockStore) ReleaseTask(context.Context, string, string) error        { 
 func (m *mockStore) RequeueExpiredTasks(context.Context, int) (int64, error)  { return 0, nil }
 func (m *mockStore) UpsertPeer(context.Context, string, string, string) error { return nil }
 func (m *mockStore) ListPeers(context.Context) ([]storage.PeerRecord, error)  { return nil, nil }
-func (m *mockStore) LogAudit(context.Context, string, string, string, string) error {
+func (m *mockStore) LogAudit(_ context.Context, actor, action, status, detail string) error {
+	m.audits = append(m.audits, actor+"|"+action+"|"+status+"|"+detail)
 	return nil
 }
 func (m *mockStore) QueryPGStats(context.Context) (int, int64, error) {
@@ -648,5 +655,193 @@ func TestEnrollmentTokensEnrollMastersAndDrain(t *testing.T) {
 	mux.ServeHTTP(uRec, uReq)
 	if uRec.Code != http.StatusOK || store.edges[0].Status != "online" {
 		t.Fatalf("expected edge-01 online after undrain, code=%d status=%s", uRec.Code, store.edges[0].Status)
+	}
+}
+
+func (m *mockStore) CreateAPIToken(_ context.Context, rec storage.APITokenRecord) error {
+	if m.apiTokens == nil {
+		m.apiTokens = make(map[string]*storage.APITokenRecord)
+	}
+	r := rec
+	m.apiTokens[rec.TokenHash] = &r
+	return nil
+}
+
+func (m *mockStore) LookupAPIToken(_ context.Context, tokenHash string) (storage.APITokenRecord, bool, error) {
+	r, ok := m.apiTokens[tokenHash]
+	if !ok || r.RevokedAt != nil {
+		return storage.APITokenRecord{}, false, nil
+	}
+	if r.ExpiresAt != nil && time.Now().After(*r.ExpiresAt) {
+		return storage.APITokenRecord{}, false, nil
+	}
+	return *r, true, nil
+}
+
+func (m *mockStore) ListAPITokens(context.Context) ([]storage.APITokenRecord, error) {
+	var out []storage.APITokenRecord
+	for _, r := range m.apiTokens {
+		out = append(out, *r)
+	}
+	return out, nil
+}
+
+func (m *mockStore) RevokeAPIToken(_ context.Context, name string) (bool, error) {
+	now := time.Now()
+	for _, r := range m.apiTokens {
+		if r.Name == name && r.RevokedAt == nil {
+			r.RevokedAt = &now
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func TestRBACScopedTokensAndAuditActor(t *testing.T) {
+	store := &mockStore{}
+	broker := connection.NewBroker()
+	policy := authorization.NewPolicy(protocol.ActionPurgeCache, protocol.ActionOriginSync)
+	mux := http.NewServeMux()
+	NewServer(store, policy).
+		WithBearerToken("bootstrap-secret").
+		WithBroadcaster(&mockBroadcaster{broker: broker}).
+		RegisterRoutes(mux)
+
+	callAs := func(tok, method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Bootstrap admin creates purge-only and readonly tokens.
+	purgeTokRec := callAs("bootstrap-secret", http.MethodPost, "/api/v1/tokens", `{"name":"ci-purge","role":"purge"}`)
+	if purgeTokRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating purge token, got %d (%s)", purgeTokRec.Code, purgeTokRec.Body.String())
+	}
+	var purgeResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(purgeTokRec.Body).Decode(&purgeResp)
+
+	readTokRec := callAs("bootstrap-secret", http.MethodPost, "/api/v1/tokens", `{"name":"viewer","role":"readonly"}`)
+	if readTokRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating readonly token, got %d", readTokRec.Code)
+	}
+	var readResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(readTokRec.Body).Decode(&readResp)
+
+	// 2. Readonly token can GET origins, cannot POST purge.
+	if rec := callAs(readResp.Token, http.MethodGet, "/api/v1/origins", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected readonly GET origins 200, got %d", rec.Code)
+	}
+	if rec := callAs(readResp.Token, http.MethodPost, "/api/v1/purge", `{"host":"cdn.example.local","mode":"exact","path":"/"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected readonly POST purge 403, got %d", rec.Code)
+	}
+
+	// 3. Purge token can POST purge (and logs audit actor!), cannot PUT origins or manage tokens.
+	if rec := callAs(purgeResp.Token, http.MethodPost, "/api/v1/purge", `{"host":"cdn.example.local","mode":"prefix","path":"/a"}`); rec.Code != http.StatusAccepted {
+		t.Fatalf("expected purge token POST purge 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := callAs(purgeResp.Token, http.MethodPut, "/api/v1/origins", `{"host":"cdn.example.local","origin_url":"https://93.184.216.34"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected purge token PUT origins 403, got %d", rec.Code)
+	}
+	if rec := callAs(purgeResp.Token, http.MethodPost, "/api/v1/tokens", `{"name":"x","role":"admin"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected purge token POST tokens 403, got %d", rec.Code)
+	}
+	foundActor := false
+	for _, a := range store.audits {
+		if bytes.Contains([]byte(a), []byte("token:ci-purge(purge)|purge_cache|ok")) {
+			foundActor = true
+		}
+	}
+	if !foundActor {
+		t.Fatalf("expected audit log with token:ci-purge(purge), got %v", store.audits)
+	}
+
+	// 4. Revoking purge token returns 401 on subsequent calls.
+	if rec := callAs("bootstrap-secret", http.MethodDelete, "/api/v1/tokens/ci-purge", ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 revoking token, got %d", rec.Code)
+	}
+	if rec := callAs(purgeResp.Token, http.MethodPost, "/api/v1/purge", `{"host":"cdn.example.local","mode":"prefix","path":"/a"}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after token revocation, got %d", rec.Code)
+	}
+}
+
+func TestRenewCertProofOfPossession(t *testing.T) {
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "lambda-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+
+	curKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	curDER, _ := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "edge-rekey-1"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	}, caCert, &curKey.PublicKey, caKey)
+	curPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: curDER}))
+
+	newKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csrDER, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "edge-rekey-1"},
+	}, newKey)
+	csrPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+
+	ts := time.Now().Unix()
+	csrHash := sha256.Sum256([]byte(csrPEM))
+	msg := fmt.Sprintf("lambda-renew:%s:%d:%s", "edge-rekey-1", ts, hex.EncodeToString(csrHash[:]))
+	digest := sha256.Sum256([]byte(msg))
+	sig, _ := ecdsa.SignASN1(rand.Reader, curKey, digest[:])
+
+	mux := http.NewServeMux()
+	NewServer(&mockStore{}, authorization.NewPolicy()).
+		WithBearerToken("t").
+		WithEnrollmentCA(caCert, caKey, caPEM).
+		RegisterRoutes(mux)
+
+	body, _ := json.Marshal(map[string]any{
+		"edge_id":          "edge-rekey-1",
+		"current_cert_pem": curPEM,
+		"csr_pem":          csrPEM,
+		"timestamp":        ts,
+		"signature":        base64.StdEncoding.EncodeToString(sig),
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/certs/renew", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 cert renew, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		CertPEM string `json:"cert_pem"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&resp)
+	blk, _ := pem.Decode([]byte(resp.CertPEM))
+	renewed, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil || renewed.Subject.CommonName != "edge-rekey-1" || renewed.SerialNumber.Cmp(big.NewInt(2)) == 0 {
+		t.Fatalf("expected freshly signed certificate with new serial, err=%v cert=%+v", err, renewed)
+	}
+
+	// Wrong signature must be rejected with 401.
+	badBody, _ := json.Marshal(map[string]any{
+		"edge_id":          "edge-rekey-1",
+		"current_cert_pem": curPEM,
+		"csr_pem":          csrPEM,
+		"timestamp":        ts,
+		"signature":        base64.StdEncoding.EncodeToString([]byte("invalid-sig")),
+	})
+	badRec := httptest.NewRecorder()
+	mux.ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, "/api/v1/certs/renew", bytes.NewReader(badBody)))
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad PoP signature, got %d", badRec.Code)
 	}
 }

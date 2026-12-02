@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -132,11 +131,13 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities": map[string]any{
-					"tools": map[string]any{"listChanged": false},
+					"tools":     map[string]any{"listChanged": false},
+					"resources": map[string]any{"listChanged": false},
+					"prompts":   map[string]any{"listChanged": false},
 				},
 				"serverInfo": map[string]any{
 					"name":    "lambda-cdn-mcp",
-					"version": "1.0.0",
+					"version": "1.1.0",
 				},
 			},
 		}
@@ -165,102 +166,69 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				"isError": isErr,
 			},
 		}
+	case "resources/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"resources": resourceCatalog()},
+		}
+	case "resources/read":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.URI) == "" {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "uri is required"}}
+		}
+		mimeType, content, ok := readResource(p.URI)
+		if !ok {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32002, Message: "resource not found: " + p.URI}}
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"contents": []map[string]any{{
+					"uri":      p.URI,
+					"mimeType": mimeType,
+					"text":     content,
+				}},
+			},
+		}
+	case "prompts/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"prompts": promptCatalog()},
+		}
+	case "prompts/get":
+		var p struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.Name) == "" {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "prompt name is required"}}
+		}
+		desc, body, ok := getPrompt(p.Name, p.Arguments)
+		if !ok {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "prompt not found: " + p.Name}}
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"description": desc,
+				"messages": []map[string]any{{
+					"role":    "user",
+					"content": map[string]any{"type": "text", "text": body},
+				}},
+			},
+		}
 	default:
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
 		}
-	}
-}
-
-func objSchema(props map[string]any, required ...string) map[string]any {
-	s := map[string]any{
-		"type":       "object",
-		"properties": props,
-	}
-	if len(required) > 0 {
-		s["required"] = required
-	}
-	return s
-}
-
-func toolCatalog() []toolDefinition {
-	return []toolDefinition{
-		{Name: "lambda_cluster_status", Description: "Summarize Control Plane Masters, Edge peers by region/status, cache hit ratio, and open circuit breakers", InputSchema: objSchema(map[string]any{})},
-		{Name: "lambda_list_masters", Description: "List active and historical Control Plane Master instances and leadership state", InputSchema: objSchema(map[string]any{})},
-		{Name: "lambda_list_edges", Description: "List Edge peers with status, region, HTTP/QUIC/P2P addresses, cache telemetry, draining state, and top blocked IPs", InputSchema: objSchema(map[string]any{})},
-		{
-			Name:        "lambda_create_join_token",
-			Description: "Mint a single-use or limited-use enrollment token and return a ready-to-run lambda-edge -join command",
-			InputSchema: objSchema(map[string]any{
-				"region":       map[string]any{"type": "string", "description": "Target region for the enrolling edge (e.g. tr, de, nl)"},
-				"edge_id_hint": map[string]any{"type": "string", "description": "Optional fixed edge ID hint"},
-				"max_uses":     map[string]any{"type": "integer", "description": "Maximum uses before token expires (default 1)"},
-				"ttl_seconds":  map[string]any{"type": "integer", "description": "Token lifetime in seconds (default 900)"},
-			}),
-		},
-		{
-			Name:        "lambda_drain_edge",
-			Description: "Place an Edge node into or out of zero-downtime drain mode",
-			InputSchema: objSchema(map[string]any{
-				"edge_id":  map[string]any{"type": "string", "description": "Target Edge ID"},
-				"draining": map[string]any{"type": "boolean", "description": "true to drain, false to undrain"},
-			}, "edge_id", "draining"),
-		},
-		{Name: "lambda_list_origins", Description: "List all configured Origin rules and WAF/caching policies", InputSchema: objSchema(map[string]any{})},
-		{
-			Name:        "lambda_upsert_origin",
-			Description: "Create or update an OriginRule (host, origin_url, TTL, SWR, Vary, query stripping, WAF mode & custom rules)",
-			InputSchema: objSchema(map[string]any{
-				"host":                           map[string]any{"type": "string"},
-				"origin_url":                     map[string]any{"type": "string"},
-				"default_ttl_seconds":            map[string]any{"type": "integer"},
-				"stale_while_revalidate_seconds": map[string]any{"type": "integer"},
-				"vary_headers":                   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"ignore_query_params":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"waf_mode":                       map[string]any{"type": "string", "enum": []string{"on", "off", "detect"}},
-				"waf_score_threshold":            map[string]any{"type": "integer"},
-			}, "host", "origin_url"),
-		},
-		{
-			Name:        "lambda_delete_origin",
-			Description: "Delete an OriginRule by host",
-			InputSchema: objSchema(map[string]any{"host": map[string]any{"type": "string"}}, "host"),
-		},
-		{
-			Name:        "lambda_purge_cache",
-			Description: "Invalidate cached objects cluster-wide by exact path or prefix",
-			InputSchema: objSchema(map[string]any{
-				"host": map[string]any{"type": "string"},
-				"mode": map[string]any{"type": "string", "enum": []string{"exact", "prefix"}},
-				"path": map[string]any{"type": "string"},
-			}, "host", "path"),
-		},
-		{
-			Name:        "lambda_ban_ip",
-			Description: "Add, remove, or replace cluster-wide persistent IP/CIDR bans",
-			InputSchema: objSchema(map[string]any{
-				"action": map[string]any{"type": "string", "enum": []string{"add", "remove", "replace"}},
-				"ips":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			}, "ips"),
-		},
-		{
-			Name:        "lambda_edge_diagnostics",
-			Description: "Fetch live Prometheus metrics from Master or a specific Edge metrics URL",
-			InputSchema: objSchema(map[string]any{
-				"metrics_url": map[string]any{"type": "string", "description": "Optional Edge metrics URL; defaults to Master /metrics"},
-			}),
-		},
-		{
-			Name:        "lambda_verify_flow",
-			Description: "Send an HTTP(S) probe to an Edge or Router endpoint and inspect cache, routing, circuit breaker, and WAF headers",
-			InputSchema: objSchema(map[string]any{
-				"url":    map[string]any{"type": "string", "description": "Target Edge or Router URL"},
-				"host":   map[string]any{"type": "string", "description": "Optional Host header override"},
-				"region": map[string]any{"type": "string", "description": "Optional X-Client-Region header"},
-			}, "url"),
-		},
 	}
 }
 
@@ -290,103 +258,6 @@ func (s *Server) doControl(ctx context.Context, method, path string, body any) (
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	return resp.StatusCode, data, err
-}
-
-func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
-	if len(rawArgs) == 0 {
-		rawArgs = json.RawMessage("{}")
-	}
-	switch name {
-	case "lambda_list_masters":
-		return s.forwardControl(ctx, http.MethodGet, "/api/v1/masters", nil)
-	case "lambda_list_edges":
-		return s.forwardControl(ctx, http.MethodGet, "/api/v1/edges", nil)
-	case "lambda_list_origins":
-		return s.forwardControl(ctx, http.MethodGet, "/api/v1/origins", nil)
-	case "lambda_cluster_status":
-		return s.toolClusterStatus(ctx)
-	case "lambda_create_join_token":
-		var args map[string]any
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return err.Error(), true
-		}
-		code, data, err := s.doControl(ctx, http.MethodPost, "/api/v1/enrollment-tokens", args)
-		if err != nil {
-			return err.Error(), true
-		}
-		if code >= 400 {
-			return string(data), true
-		}
-		var parsed map[string]any
-		_ = json.Unmarshal(data, &parsed)
-		tok, _ := parsed["token"].(string)
-		reg, _ := parsed["region"].(string)
-		if reg == "" {
-			reg = "default"
-		}
-		parsed["enroll_command"] = fmt.Sprintf("lambda-edge -id auto -region %s -join %s -join-token %s -edge-addr :443 -edge-p2p-addr :9443", reg, s.controlURL, tok)
-		out, _ := json.MarshalIndent(parsed, "", "  ")
-		return string(out), false
-	case "lambda_drain_edge":
-		var args struct {
-			EdgeID   string `json:"edge_id"`
-			Draining bool   `json:"draining"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.EdgeID) == "" {
-			return "edge_id is required", true
-		}
-		action := "drain"
-		if !args.Draining {
-			action = "undrain"
-		}
-		return s.forwardControl(ctx, http.MethodPost, "/api/v1/edges/"+url.PathEscape(args.EdgeID)+"/"+action, nil)
-	case "lambda_upsert_origin":
-		var args map[string]any
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return err.Error(), true
-		}
-		return s.forwardControl(ctx, http.MethodPut, "/api/v1/origins", args)
-	case "lambda_delete_origin":
-		var args struct {
-			Host string `json:"host"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Host) == "" {
-			return "host is required", true
-		}
-		return s.forwardControl(ctx, http.MethodDelete, "/api/v1/origins/"+url.PathEscape(args.Host), nil)
-	case "lambda_purge_cache":
-		var args map[string]any
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return err.Error(), true
-		}
-		return s.forwardControl(ctx, http.MethodPost, "/api/v1/purge", args)
-	case "lambda_ban_ip":
-		return s.toolBanIP(ctx, rawArgs)
-	case "lambda_edge_diagnostics":
-		var args struct {
-			MetricsURL string `json:"metrics_url"`
-		}
-		_ = json.Unmarshal(rawArgs, &args)
-		target := strings.TrimSpace(args.MetricsURL)
-		if target == "" {
-			target = s.controlURL + "/metrics"
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-		if err != nil {
-			return err.Error(), true
-		}
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			return err.Error(), true
-		}
-		defer resp.Body.Close()
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		return string(raw), resp.StatusCode >= 400
-	case "lambda_verify_flow":
-		return s.toolVerifyFlow(ctx, rawArgs)
-	default:
-		return "unknown tool: " + name, true
-	}
 }
 
 func (s *Server) forwardControl(ctx context.Context, method, path string, body any) (string, bool) {
@@ -506,44 +377,6 @@ func (s *Server) toolBanIP(ctx context.Context, rawArgs json.RawMessage) (string
 		}
 	}
 	return s.forwardControl(ctx, http.MethodPost, "/api/v1/security/bans", map[string]any{"blocked_ips": next})
-}
-
-func (s *Server) toolVerifyFlow(ctx context.Context, rawArgs json.RawMessage) (string, bool) {
-	var args struct {
-		URL    string `json:"url"`
-		Host   string `json:"host"`
-		Region string `json:"region"`
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.URL) == "" {
-		return "url is required", true
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, args.URL, nil)
-	if err != nil {
-		return err.Error(), true
-	}
-	if args.Host != "" {
-		req.Host = args.Host
-	}
-	if args.Region != "" {
-		req.Header.Set("X-Client-Region", args.Region)
-	}
-	resp, err := s.probeClient.Do(req)
-	if err != nil {
-		return err.Error(), true
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-
-	out, _ := json.MarshalIndent(map[string]any{
-		"status":           resp.StatusCode,
-		"x_cache":          resp.Header.Get("X-Cache"),
-		"x_cache_peer":     resp.Header.Get("X-Cache-Peer"),
-		"x_edge_id":        resp.Header.Get("X-Edge-ID"),
-		"x_routed_edge":    resp.Header.Get("X-Routed-Edge"),
-		"x_lambda_circuit": resp.Header.Get("X-Lambda-Circuit"),
-		"x_lambda_waf":     resp.Header.Get("X-Lambda-WAF-Rule"),
-	}, "", "  ")
-	return string(out), false
 }
 
 // ClientSnippet returns a ready-to-paste MCP client configuration snippet.
